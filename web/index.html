@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>relay :: chat</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<!-- Login overlay: shown until AUTH/AUTH_SUCCESS completes -->
+<div id="join" class="overlay">
+  <form id="join-form" class="join-box">
+    <pre class="ascii-banner" aria-label="relay signal">
+relay://signal
+[ idle ] -----
+    </pre>
+    <label for="username">username</label>
+    <input id="username" maxlength="32" autocomplete="username" autofocus>
+    <label for="password">password</label>
+    <input id="password" type="password" maxlength="128"
+           autocomplete="current-password">
+    <label for="server">server</label>
+    <input id="server">
+    <button id="connect" type="submit">connect &gt;</button>
+    <p id="join-error" class="error" role="alert" hidden></p>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <aside id="sidebar">
+    <div id="signal" class="side-head" role="status">relay::signal [online]</div>
+    <ul id="clients"></ul>
+    <div class="side-foot"><span id="me"></span>
+      <button id="exit" type="button">.exit</button>
+    </div>
+  </aside>
+  <main id="chat" tabindex="-1">
+    <header id="peer-head">select a client to chat ~</header>
+    <ol id="messages" aria-live="polite"></ol>
+    <form id="composer" aria-label="Message composer">
+      <span class="prompt">&gt;</span>
+      <input id="input" autocomplete="off" aria-label="Message"
+             placeholder="message… (click a received message to reply)">
+      <button type="submit">send</button>
+    </form>
+    <div id="reply-bar" hidden>
+      replying to <span id="reply-quote"></span>
+      <button type="button" id="cancel-reply" aria-label="cancel reply">x</button>
+    </div>
+  </main>
+</div>
+<script src="chat.js"></script>
+</body>
+</html>
