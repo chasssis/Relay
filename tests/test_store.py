@@ -31,5 +31,11 @@ class TestStore(unittest.TestCase):
         self.assertIsNone(small.get("m1"))
         self.assertIsNotNone(small.get("m4"))
 
+    def test_capacity_must_retain_at_least_one_message(self):
+        for invalid in (0, -1, True, 1.5):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    MessageStore(capacity=invalid)
+
 if __name__ == "__main__":
     unittest.main()

@@ -58,6 +58,7 @@ class TestClientSession(unittest.TestCase):
             successful.display({"type": "AUTH_SUCCESS", "id": "alice#1234"})
         self.assertTrue(successful.auth_complete.is_set())
         self.assertTrue(successful.authenticated.is_set())
+        self.assertEqual(successful.identity, "alice#1234")
 
         failed = ClientSession(RecordingSocket())
         with contextlib.redirect_stdout(io.StringIO()):
@@ -70,6 +71,21 @@ class TestClientSession(unittest.TestCase):
         self.assertFalse(failed.authenticated.is_set())
         self.assertTrue(failed.stop_event.is_set())
         self.assertEqual(failed.auth_error, "authentication failed")
+
+        server_full = ClientSession(RecordingSocket())
+        with contextlib.redirect_stdout(io.StringIO()):
+            server_full.display({
+                "type": "ERROR",
+                "code": "SERVER_FULL",
+                "detail": "server client capacity reached",
+            })
+        self.assertTrue(server_full.auth_complete.is_set())
+        self.assertFalse(server_full.authenticated.is_set())
+        self.assertTrue(server_full.stop_event.is_set())
+        self.assertEqual(
+            server_full.auth_error,
+            "server client capacity reached",
+        )
 
     def test_receipt_includes_id_target_and_body(self):
         session = ClientSession(RecordingSocket())
@@ -135,6 +151,31 @@ class TestClientSession(unittest.TestCase):
                              "to": "Alice#5678", "body": "answer", "reply_to": "absent"})
         self.assertIn("missing: absent", missing.getvalue())
 
+    def test_reply_to_own_outgoing_message_labels_author_as_you(self):
+        session = ClientSession(RecordingSocket())
+        session.identity = "Alice#5678"
+        session.send({
+            "type": "DM",
+            "id": "mine-1",
+            "from": session.identity,
+            "to": "Bob#1234",
+            "body": "outgoing",
+            "reply_to": None,
+        })
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            session.display({
+                "type": "DM",
+                "id": "reply-1",
+                "from": "Bob#1234",
+                "to": session.identity,
+                "body": "answer",
+                "reply_to": "mine-1",
+            })
+
+        self.assertIn("> you: outgoing", output.getvalue())
+
     def test_protocol_error_reports_and_stops_receive_loop(self):
         # A complete JSON scalar frame decodes, then fails message validation.
         malformed = struct.pack(">I", 2) + b"[]"
@@ -144,7 +185,16 @@ class TestClientSession(unittest.TestCase):
             session.receive_loop()
 
         self.assertTrue(session.stop_event.is_set())
+        self.assertTrue(session.auth_complete.is_set())
         self.assertIn("protocol error", output.getvalue().lower())
+
+    def test_eof_during_authentication_releases_waiter_immediately(self):
+        session = ClientSession(RecordingSocket([b""]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            session.receive_loop()
+
+        self.assertTrue(session.auth_complete.is_set())
+        self.assertFalse(session.authenticated.is_set())
 
 
 class TestConnect(unittest.TestCase):

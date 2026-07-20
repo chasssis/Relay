@@ -24,6 +24,66 @@ else:
     HAVE_WS = True
 
 
+class TCPWireClient:
+    """Framed test peer with predicate-based receive buffering."""
+
+    def __init__(self, port):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.decoder = FrameDecoder()
+        self.pending = []
+
+    def send(self, message):
+        self.sock.sendall(encode_frame(message))
+
+    def receive_matching(self, predicate, timeout=5):
+        deadline = time.monotonic() + timeout
+        while True:
+            for index, message in enumerate(self.pending):
+                if predicate(message):
+                    return self.pending.pop(index)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f"no matching TCP message; got {self.pending}")
+            self.sock.settimeout(remaining)
+            data = self.sock.recv(4096)
+            if not data:
+                raise EOFError("TCP connection closed before matching message")
+            self.pending.extend(self.decoder.feed(data))
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+class WSWireClient:
+    """WebSocket test peer with the same receive interface as TCPWireClient."""
+
+    def __init__(self, port):
+        self.conn = ws_connect(f"ws://127.0.0.1:{port}")
+        self.pending = []
+
+    def send(self, message):
+        self.conn.send(json.dumps(message))
+
+    def receive_matching(self, predicate, timeout=5):
+        deadline = time.monotonic() + timeout
+        while True:
+            for index, message in enumerate(self.pending):
+                if predicate(message):
+                    return self.pending.pop(index)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f"no matching WS message; got {self.pending}")
+            raw = self.conn.recv(timeout=remaining)
+            self.pending.append(json.loads(raw))
+
+    def close(self):
+        self.conn.close()
+
+
 @unittest.skipUnless(HAVE_WS, "pip install websockets")
 class TestCrossTransport(unittest.TestCase):
     @classmethod
@@ -140,6 +200,102 @@ class TestCrossTransport(unittest.TestCase):
                     pass
                 tsock.close()
 
+    def test_simultaneous_group_clients_share_roster_and_route(self):
+        clients = [
+            TCPWireClient(self.tcp_ready.port) for _ in range(3)
+        ] + [
+            WSWireClient(self.ws_ready.port) for _ in range(3)
+        ]
+        ids = [None] * len(clients)
+        errors = []
+        join_barrier = threading.Barrier(len(clients))
+
+        def authenticate(index, client):
+            try:
+                join_barrier.wait(5)
+                client.send(auth_message(f"Group{index}"))
+                success = client.receive_matching(
+                    lambda message: message["type"] == "AUTH_SUCCESS"
+                )
+                ids[index] = success["id"]
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=authenticate, args=(index, client))
+            for index, client in enumerate(clients)
+        ]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(8)
+            self.assertTrue(all(not thread.is_alive() for thread in threads))
+            self.assertEqual(errors, [])
+            self.assertEqual(len(set(ids)), len(clients))
+
+            expected_roster = set(ids)
+            for client in clients:
+                listing = client.receive_matching(
+                    lambda message: (
+                        message["type"] == "CLIENT_LIST"
+                        and set(message["clients"]) == expected_roster
+                    )
+                )
+                self.assertEqual(set(listing["clients"]), expected_roster)
+
+            send_barrier = threading.Barrier(len(clients))
+
+            def send_ring_message(index, client):
+                send_barrier.wait(5)
+                client.send({
+                    "type": "DM",
+                    "id": f"group-ring-{index}",
+                    "from": ids[index],
+                    "to": ids[(index + 1) % len(ids)],
+                    "body": f"message from group member {index}",
+                    "reply_to": None,
+                })
+
+            senders = [
+                threading.Thread(target=send_ring_message, args=(index, client))
+                for index, client in enumerate(clients)
+            ]
+            for thread in senders:
+                thread.start()
+            for thread in senders:
+                thread.join(8)
+            self.assertTrue(all(not thread.is_alive() for thread in senders))
+
+            for sender_index in range(len(clients)):
+                message_id = f"group-ring-{sender_index}"
+                recipient = clients[(sender_index + 1) % len(clients)]
+                dm = recipient.receive_matching(
+                    lambda message, expected=message_id: (
+                        message["type"] == "DM" and message["id"] == expected
+                    )
+                )
+                self.assertEqual(dm["from"], ids[sender_index])
+                recipient.send({"type": "ACK_READ", "msg_id": message_id})
+
+            for sender_index, client in enumerate(clients):
+                message_id = f"group-ring-{sender_index}"
+                client.receive_matching(
+                    lambda message, expected=message_id: (
+                        message["type"] == "ACK_DELIVERED"
+                        and message["msg_id"] == expected
+                    )
+                )
+                client.receive_matching(
+                    lambda message, expected=message_id: (
+                        message["type"] == "ACK_READ"
+                        and message["msg_id"] == expected
+                    )
+                )
+        finally:
+            for client in clients:
+                client.close()
+
     def test_binary_frame_is_rejected(self):
         ws = ws_connect(f"ws://127.0.0.1:{self.ws_ready.port}")
         try:
@@ -148,6 +304,16 @@ class TestCrossTransport(unittest.TestCase):
             self.assertEqual(response["type"], "ERROR")
             self.assertEqual(response["code"], "PROTOCOL")
             self.assertIn("must be text", response["detail"])
+        finally:
+            ws.close()
+
+    def test_excessively_nested_json_returns_protocol_error(self):
+        ws = ws_connect(f"ws://127.0.0.1:{self.ws_ready.port}")
+        try:
+            ws.send("[" * 2000 + "0" + "]" * 2000)
+            response = json.loads(ws.recv(timeout=5))
+            self.assertEqual(response["type"], "ERROR")
+            self.assertEqual(response["code"], "PROTOCOL")
         finally:
             ws.close()
 

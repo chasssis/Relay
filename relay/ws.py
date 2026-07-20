@@ -54,7 +54,7 @@ def serve_ws(host: str, port: int, router: Router,
                     if not isinstance(raw, str):
                         raise ProtocolError("WebSocket messages must be text")
                     msg = validate(json.loads(raw))
-                except (json.JSONDecodeError, ProtocolError) as e:
+                except (json.JSONDecodeError, ProtocolError, RecursionError) as e:
                     session.send({"type": "ERROR", "code": "PROTOCOL",
                                   "detail": str(e)})
                     continue

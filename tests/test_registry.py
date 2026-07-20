@@ -1,5 +1,5 @@
 import unittest
-from relay.registry import ClientRegistry, ClientSession
+from relay.registry import ClientRegistry, ClientSession, RegistryFullError
 
 class FakeSession(ClientSession):
     def __init__(self):
@@ -52,6 +52,15 @@ class TestRegistry(unittest.TestCase):
                 reg._sessions[f"Full#{n:04d}"] = None
         with self.assertRaises(RuntimeError):
             reg.assign_id("Full")
+
+    def test_protocol_roster_capacity_is_enforced(self):
+        reg = ClientRegistry(max_clients=1)
+        first = FakeSession()
+        first.id = reg.assign_id("First")
+        reg.add(first)
+
+        with self.assertRaises(RegistryFullError):
+            reg.assign_id("Second")
 
 if __name__ == "__main__":
     unittest.main()

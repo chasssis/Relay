@@ -45,7 +45,7 @@ class FrameDecoder:
             del self._buf[:_HEADER.size + length]
             try:
                 messages.append(json.loads(body.decode("utf-8")))
-            except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as e:
                 raise ProtocolError(f"bad frame body: {e}") from e
         return messages
 

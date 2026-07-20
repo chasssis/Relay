@@ -97,10 +97,14 @@ class PasswordStore:
     """Immutable username-to-password-hash records loaded from JSON."""
 
     def __init__(self, records: dict[str, dict[str, object]]) -> None:
-        self._records = {
-            normalize_username(username): dict(record)
-            for username, record in records.items()
-        }
+        self._records: dict[str, dict[str, object]] = {}
+        for username, record in records.items():
+            canonical = normalize_username(username)
+            if canonical in self._records:
+                raise ValueError(
+                    f"duplicate canonical credential username: {canonical}"
+                )
+            self._records[canonical] = dict(record)
         self._dummy_record: dict[str, object] = {
             "algorithm": "scrypt",
             "salt": base64.b64encode(_DUMMY_SALT).decode("ascii"),
@@ -147,7 +151,7 @@ class PasswordStore:
         """Build an in-memory store for tests and controlled tooling."""
         return cls(
             {
-                normalize_username(username): create_password_record(password)
+                username: create_password_record(password)
                 for username, password in passwords.items()
             }
         )

@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 from relay.protocol import encode_frame, FrameDecoder, ProtocolError, MAX_FRAME
 from relay.protocol import validate
 
@@ -43,6 +44,20 @@ class TestFraming(unittest.TestCase):
         dec = FrameDecoder()
         with self.assertRaises(ProtocolError):
             dec.feed(struct.pack(">I", len(bad)) + bad)
+
+    def test_excessively_nested_json_is_a_protocol_error(self):
+        import struct
+        body = b"[]"
+        dec = FrameDecoder()
+        # The depth at which json.loads raises depends on the interpreter's
+        # recursion limit and decoder implementation. Simulate the documented
+        # decoder failure directly so this test is deterministic everywhere.
+        with patch(
+            "relay.protocol.json.loads",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            with self.assertRaises(ProtocolError):
+                dec.feed(struct.pack(">I", len(body)) + body)
 
 class TestValidate(unittest.TestCase):
     def test_valid_auth(self):

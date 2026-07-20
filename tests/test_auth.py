@@ -62,6 +62,16 @@ class TestPasswordStore(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     normalize_username(invalid)
 
+    def test_duplicate_casefolded_usernames_are_rejected(self):
+        record = create_password_record("correct horse battery staple")
+        with self.assertRaisesRegex(ValueError, "duplicate canonical"):
+            PasswordStore({"Alice": record, "alice": record})
+        with self.assertRaisesRegex(ValueError, "duplicate canonical"):
+            PasswordStore.from_passwords({
+                "Alice": "correct horse battery staple",
+                "alice": "another correct password",
+            })
+
 
 class TestAuthenticator(unittest.TestCase):
     def setUp(self):

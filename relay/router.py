@@ -8,7 +8,7 @@ import threading
 import weakref
 
 from relay.auth import Authenticator
-from relay.registry import ClientRegistry, ClientSession
+from relay.registry import ClientRegistry, ClientSession, RegistryFullError
 from relay.store import MessageStore, StoredMessage
 
 
@@ -115,14 +115,27 @@ class Router:
             # recheck so direct concurrent callers cannot create two IDs.
             if session.id is not None:
                 duplicate = True
+                registry_full = False
                 assigned_id = None
             else:
                 duplicate = False
-                session.id = self.registry.assign_id(decision.username)
-                self.registry.add(session)
-                self._identity_ready[session] = False
-                self._roster_version += 1
-                assigned_id = session.id
+                try:
+                    session.id = self.registry.assign_id(decision.username)
+                except RegistryFullError:
+                    registry_full = True
+                    assigned_id = None
+                else:
+                    registry_full = False
+                    self.registry.add(session)
+                    self._identity_ready[session] = False
+                    self._roster_version += 1
+                    assigned_id = session.id
+        if registry_full:
+            self._send(session, {
+                "type": "ERROR", "code": "SERVER_FULL",
+                "detail": "server client capacity reached",
+            })
+            return
         if duplicate or assigned_id is None:
             self._send(session, {
                 "type": "ERROR", "code": "PROTOCOL",

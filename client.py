@@ -60,6 +60,7 @@ class ClientSession:
         self.auth_complete = threading.Event()
         self.authenticated = threading.Event()
         self.auth_error: str | None = None
+        self.identity: str | None = None
 
         # TCP frames must not interleave when the receiver sends ACK_READ at
         # the same instant that the controller sends a command.
@@ -125,11 +126,15 @@ class ClientSession:
             # Wakes the command controller even when no one types another
             # console line after the receive side dies.
             self.stop_event.set()
+            # Also release main() immediately if the peer disappears or sends
+            # malformed data during authentication.
+            self.auth_complete.set()
 
     def display(self, msg: dict) -> None:
         """Render a validated server message and maintain message context."""
         message_type = msg["type"]
         if message_type == "AUTH_SUCCESS":
+            self.identity = msg["id"]
             print(f"* you are {msg['id']}")
             self.authenticated.set()
             self.auth_complete.set()
@@ -157,7 +162,11 @@ class ClientSession:
                 if original is None:
                     print(f"    > [original missing: {msg['reply_to']}]")
                 else:
-                    author = original["from"] or "you"
+                    author = (
+                        "you"
+                        if original["from"] == self.identity
+                        else original["from"] or "you"
+                    )
                     print(f"    > {author}: {original['body']}")
             print(f"[{number}] {msg['from']}: {msg['body']}")
 
@@ -178,6 +187,10 @@ class ClientSession:
                                f"{original['to']}: {original['body']})")
         elif message_type == "ERROR":
             print(f"! {msg['code']}: {msg['detail']}")
+            if not self.authenticated.is_set():
+                self.auth_error = msg["detail"]
+                self.auth_complete.set()
+                self.stop_event.set()
 
 
 def _read_input(lines: queue.Queue[str], stop_event: threading.Event) -> None:
@@ -209,7 +222,11 @@ def _run_commands(session: ClientSession) -> None:
         except queue.Empty:
             continue
 
-        command = parse_command(line, session.command_context())
+        if session.identity is None:
+            raise ProtocolError("cannot send commands before authentication")
+        command = parse_command(
+            line, session.command_context(), session.identity
+        )
         if command["type"] == "_local":
             if command["action"] == "list":
                 session.show_roster()

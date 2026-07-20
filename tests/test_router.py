@@ -112,6 +112,25 @@ class TestJoinExit(unittest.TestCase):
             "detail": "authentication failed",
         }])
 
+    def test_full_registry_returns_error_without_ghost_session(self):
+        router = Router(
+            ClientRegistry(max_clients=1),
+            MessageStore(),
+            AllowAllAuthenticator(),
+        )
+        first = join(router, "First")
+        rejected = FakeSession()
+
+        router.handle(rejected, auth_message("Second"))
+
+        self.assertIsNone(rejected.id)
+        self.assertEqual(router.registry.ids(), [first.id])
+        self.assertEqual(rejected.sent, [{
+            "type": "ERROR",
+            "code": "SERVER_FULL",
+            "detail": "server client capacity reached",
+        }])
+
     def test_authenticated_client_cannot_send_server_message_types(self):
         s = join(self.router, "Alice")
         self.router.handle(s, {

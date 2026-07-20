@@ -32,6 +32,7 @@ class TestWebStateAndLayout(unittest.TestCase):
 
     def test_composer_is_named(self):
         self.assertIn('aria-label="Message composer"', self.html)
+        self.assertIn('maxlength="4096"', self.html)
 
     def test_login_uses_password_field_and_secure_websocket_default(self):
         self.assertIn('id="password" type="password"', self.html)

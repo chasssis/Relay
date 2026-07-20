@@ -24,6 +24,8 @@ class MessageStore:
     """Thread-safe bounded store, evicts oldest at capacity."""
 
     def __init__(self, capacity: int = 10_000) -> None:
+        if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity < 1:
+            raise ValueError("message store capacity must be a positive integer")
         self._messages: OrderedDict[str, StoredMessage] = OrderedDict()
         self._capacity = capacity
         self._lock = threading.Lock()

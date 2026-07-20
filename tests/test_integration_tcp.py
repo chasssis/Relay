@@ -6,6 +6,7 @@ import time
 import unittest
 
 from relay.protocol import FrameDecoder, MAX_FRAME, encode_frame
+from relay.commands import parse_command
 from relay.registry import ClientRegistry
 from relay.router import Router
 from relay.store import MessageStore
@@ -120,6 +121,33 @@ class TestTCPIntegration(unittest.TestCase):
         finally:
             a.close()
             b.close()
+
+    def test_terminal_parser_dm_uses_authenticated_sender_and_stays_connected(self):
+        client = TestClient(self.port)
+        try:
+            client.send(auth_message("Terminal"))
+            client_id = client.recv_until("AUTH_SUCCESS")["id"]
+            client.recv_until("CLIENT_LIST")
+
+            command = parse_command(
+                f".msg {client_id} yo", {}, client_id
+            )
+            self.assertEqual(command["from"], client_id)
+            client.send(command)
+
+            delivered = client.recv_until("DM")
+            self.assertEqual(delivered["body"], "yo")
+            self.assertEqual(delivered["from"], client_id)
+            self.assertEqual(
+                client.recv_until("ACK_DELIVERED")["msg_id"],
+                delivered["id"],
+            )
+
+            client.send({"type": "EXIT"})
+            client.sock.settimeout(2)
+            self.assertEqual(client.sock.recv(1), b"")
+        finally:
+            client.close()
 
     def test_stalled_tls_handshake_does_not_block_accept(self):
         ready = threading.Event()

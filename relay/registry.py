@@ -10,6 +10,11 @@ import threading
 
 _NAME_RE = re.compile(r"[^A-Za-z0-9_-]")   # allowed name characters
 _MAX_NAME = 16
+MAX_CLIENTS = 1000
+
+
+class RegistryFullError(RuntimeError):
+    """No additional session can fit in the protocol roster."""
 
 
 class ClientSession:
@@ -34,8 +39,16 @@ class ClientSession:
 class ClientRegistry:
     """Thread-safe map of client-id -> live session."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_clients: int = MAX_CLIENTS) -> None:
+        if (
+            not isinstance(max_clients, int)
+            or isinstance(max_clients, bool)
+            or max_clients < 1
+            or max_clients > MAX_CLIENTS
+        ):
+            raise ValueError(f"max_clients must be between 1 and {MAX_CLIENTS}")
         self._sessions: dict[str, ClientSession] = {}
+        self._max_clients = max_clients
         self._lock = threading.Lock()
 
     def assign_id(self, name: str) -> str:
@@ -47,6 +60,10 @@ class ClientRegistry:
         """
         clean = _NAME_RE.sub("", name)[:_MAX_NAME] or "anon"
         with self._lock:
+            if len(self._sessions) >= self._max_clients:
+                raise RegistryFullError(
+                    f"client capacity {self._max_clients} reached"
+                )
             for _ in range(64):
                 cid = f"{clean}#{secrets.randbelow(10000):04d}"
                 if cid not in self._sessions:
