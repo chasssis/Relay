@@ -1,0 +1,6 @@
+# Development-only dependencies. Deliberately separate from requirements.txt:
+# the browser E2E suite in e2e/ needs Chromium, and the core suite must stay
+# runnable (and CI-gateable) without it. Install with:
+#   python -m pip install -r requirements-dev.txt
+#   python -m playwright install chromium
+playwright>=1.45

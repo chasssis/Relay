@@ -47,6 +47,35 @@ jobs:
             exit 1
           fi
 
+  # Real Chromium, real WSS, real server subprocess: the browser E2E suite,
+  # including the automated real-socket fault-injection scenario. Deliberately
+  # a separate job so the core matrix never needs Chromium. No
+  # continue-on-error anywhere: a missing Chromium ERRORS the suite by design
+  # (it must never skip), and the grep below turns any unittest skip into a
+  # failure — the same zero-skip rule the core jobs enforce, because a
+  # silently skipping browser job is exactly how the ws:// gate lost its
+  # coverage once before.
+  browser-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --requirement requirements.txt --requirement requirements-dev.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: python certs/make_certs.py
+      - name: Run the browser E2E suite with no skips
+        run: |
+          python -m unittest discover -s e2e -t . -v 2>&1 | tee e2e.log
+          status=${PIPESTATUS[0]}
+          if grep -qiE "skipped|expected failure" e2e.log; then
+            echo "::error::the E2E suite skipped a test - a skipped test is a test that cannot fail."
+            exit 1
+          fi
+          exit "$status"
+
   # The SO_SNDTIMEO write deadline has a deliberate Windows/POSIX branch whose
   # win32 arm has never run anywhere but a developer machine. A documented
   # behaviour resting on one manual run is a claim, not evidence.

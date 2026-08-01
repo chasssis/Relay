@@ -5,6 +5,11 @@
   --muted: #7B8494; --accent: #E0A458; --error: #BF616A;
 }
 * { box-sizing: border-box; margin: 0; }
+/* The UA's [hidden]{display:none} loses to any author `display` rule, so
+   without this the join overlay stays on screen after login and #app renders
+   before it. chat.js toggles visibility solely through the hidden attribute;
+   this rule makes that contract hold against every display: below. */
+[hidden] { display: none !important; }
 body {
   background: var(--bg); color: var(--text);
   font: 15px/1.5 ui-monospace, 'Cascadia Code', Consolas, monospace;
