@@ -34,13 +34,48 @@ in memory. Therefore, the server host and its private key are trusted.
 | Message replay | Duplicate IDs are rejected while retained in the bounded store | An old ID may be reused after eviction or restart; there is no persistent replay ledger. |
 | Cross-Site WebSocket Hijacking | Production server passes an explicit Origin allowlist | Misconfigured `--ws-origin` values could be too broad. The lab static page is served over HTTP. |
 | Malformed or oversized input | Frame, field, body, identifier, and roster limits; strict fields | Many valid maximum-size messages can still consume resources. There is no per-client message-rate limiter. |
+| Terminal control-sequence injection | Every remotely controlled value is passed through `_sanitize_terminal_text()` before terminal interpolation; controls render as visible escapes | The browser client renders through the DOM as text and is not affected. A pasted transcript still contains the escape text, and no attempt is made to normalise confusable/homoglyph characters. |
 | Memory exhaustion | Message store is bounded by count | The store is count-bounded rather than byte-budgeted. |
 | Connection/resource exhaustion | Setup/TLS timeouts and WebSocket queue/size limits | Thread-per-connection architecture is not designed for production-scale DoS resistance. |
-| Unreapable session behind a stalled write | Every accepted socket gets an `SO_SNDTIMEO` write deadline (`DEFAULT_WRITE_DEADLINE`, 10s); an expired write is fatal and evicts the session | A slow consumer is disconnected rather than throttled, and a peer that reads slowly but steadily is never disconnected. See "Bounded write deadline" below. |
+| Unreapable session behind a stalled write | Every accepted socket gets an `SO_SNDTIMEO` write deadline (`DEFAULT_WRITE_DEADLINE`, 10s); an expired write is fatal and evicts the session | The bound is **per write, not per event**. `_broadcast_client_list()` walks recipients sequentially and its cleanup calls `disconnect()`, which broadcasts again, so K stalled recipients among N clients cost up to O(K·N) roster writes at up to 10s each before the roster settles. It terminates, but one roster event is not bounded by 10s. A slow consumer is disconnected rather than throttled, and a peer that reads slowly but steadily is never disconnected. See "Bounded write deadline" below. |
 | Abrupt network failure | EOF/error cleanup, idempotent disconnect, roster update, application heartbeat (`PING`/`PONG`) | A half-open path is detected within one heartbeat interval plus the PONG deadline (15s + 10s by default, configurable with `--heartbeat-interval` and `--heartbeat-timeout`), not instantly. |
 | TLS private-key theft | Key is ignored by Git and remains on server | The development key is unencrypted on disk. Host compromise exposes it. |
 | Audit disclosure/tampering | Audit records omit passwords and message bodies | Logs contain usernames, peer addresses, and timestamps and need filesystem protection. |
 | Server compromise | Small dependency set, strict input handling, no persistent messages | Server compromise defeats transport confidentiality because the server is trusted. |
+
+## Terminal control-sequence injection
+
+A message body, a peer identifier, or a server error detail is attacker-
+controlled text that the terminal client prints. A terminal is not a passive
+display: it interprets control sequences embedded in what it prints. Without a
+defence, one DM could clear the screen, reposition the cursor and rewrite lines
+that were already there, change the window title via an OSC sequence, ring the
+bell, use backspace or carriage return to erase and overwrite what the client
+itself had printed, forge additional output lines that look like they came from
+Relay or from another user, or use Unicode bidirectional overrides to make text
+display in an order other than the one it is stored in.
+
+`client._sanitize_terminal_text()` is applied to every remotely controlled
+value before it is interpolated into output: DM and reply bodies, receipt
+context (message ids, recipients, stored bodies), server error codes and
+details, peer and session identifiers, roster entries, and protocol
+diagnostics. It renders controls visibly rather than executing them:
+
+| Input | Rendered as |
+|---|---|
+| LF, CR, TAB | `\n`, `\r`, `\t` |
+| C0 controls, ESC, BEL, DEL, C1 controls | `\xNN` |
+| Bidi overrides and isolates (LRE/RLE/PDF/LRO/RLO, LRI/RLI/FSI/PDI, LRM/RLM, ALM) | `\uXXXX` |
+
+Ordinary Unicode is left intact, so accented text, CJK, and emoji still display
+normally. Sanitization happens before `_print_receipt()`, which keeps its
+existing narrow-console encoding fallback.
+
+Because escaping expands text, a sanitized line is longer than the raw input;
+this is deliberate. The guarantee is that one message cannot clear or rewrite
+the terminal, change its title, ring the bell, forge extra output lines, or
+visually reorder text.
+
 
 ## Bounded write deadline
 
@@ -91,6 +126,20 @@ same reason, roster broadcasts now distinguish a deliberate skip (no identity
 yet, stale version, already delivered) from a genuine write failure, and
 converge failures on `disconnect()` so a bounded stall cannot leave a ghost in
 the roster.
+
+**What the bound does and does not cover.** The deadline bounds one *write*,
+not one *event*. `_broadcast_client_list()` walks recipients sequentially, and
+the cleanup it performs calls `disconnect()`, which broadcasts again. So K
+stalled recipients arriving in one burst produce roughly K nested walks: the
+honest worst case for a single roster event is O(K x N) roster writes, each of
+which may take up to the full deadline, before the roster settles. It always
+terminates, because each `disconnect()` removes its session from the registry
+before broadcasting, so every nested walk is strictly shorter than the one
+above it. It is nonetheless not a 10-second bound on roster convergence, and
+sizing the deadline should account for that. Making one roster event bounded
+independently of N would require concurrent or queued roster delivery, which
+is a larger change to the tested global-lock/I-O separation than this fix was
+scoped to make.
 
 ## Security assumptions
 

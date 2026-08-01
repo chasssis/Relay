@@ -74,6 +74,46 @@ NONTERMINAL_OUTCOMES = ("PENDING", "ACCEPTED")
 RETRYABLE_OUTCOMES = ("FAILED", "UNKNOWN")
 
 
+# Bidirectional formatting characters. These are legal Unicode but they let a
+# message reorder how *surrounding* text is displayed, so a body can appear to
+# say something other than what it contains.
+_BIDI_CONTROLS = frozenset(
+    "‪‫‬‭‮"   # LRE RLE PDF LRO RLO
+    "⁦⁧⁨⁩"         # LRI RLI FSI PDI
+    "‎‏"                     # LRM RLM
+    "؜"                           # ALM
+)
+# Whitespace worth showing as its own escape rather than a generic \xNN.
+_NAMED_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def _sanitize_terminal_text(value: object) -> str:
+    """Render remotely controlled text without letting it drive the terminal.
+
+    Everything a peer or the server can influence passes through here before it
+    is interpolated into terminal output. Control sequences are shown as
+    visible escapes instead of being executed, so a message cannot clear the
+    screen, rewrite the window title, ring the bell, erase what was already
+    printed, forge additional output lines, or visually reorder text. Ordinary
+    Unicode — accents, CJK, emoji — is left intact.
+    """
+    text = value if isinstance(value, str) else str(value)
+    rendered = []
+    for character in text:
+        code = ord(character)
+        if character in _NAMED_ESCAPES:
+            rendered.append(_NAMED_ESCAPES[character])
+        elif character in _BIDI_CONTROLS:
+            rendered.append(f"\\u{code:04x}")
+        elif code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            # C0, DEL, and C1 — this is where ESC (and so every ANSI/OSC
+            # sequence) is neutralised.
+            rendered.append(f"\\x{code:02x}")
+        else:
+            rendered.append(character)
+    return "".join(rendered)
+
+
 def _receipt_marker(count: int) -> str:
     """Use ticks only when the active terminal can encode them."""
     ticks = "✓" * count
@@ -271,7 +311,9 @@ class ClientSession:
             return list(self._clients)
 
     def show_roster(self) -> None:
-        print(f"* online: {', '.join(self.roster())}")
+        print("* online: " + ", ".join(
+            _sanitize_terminal_text(client_id) for client_id in self.roster()
+        ))
 
     def receive_loop(self) -> None:
         """Decode server frames until shutdown, reporting failures cleanly."""
@@ -294,11 +336,11 @@ class ClientSession:
         except ProtocolError as exc:
             # Malformed server data is a connection-level failure, not a
             # reason to dump a background-thread traceback on the terminal.
-            print(f"\n[protocol error: {exc}]")
+            print(f"\n[protocol error: {_sanitize_terminal_text(exc)}]")
             self.auth_code = "PROTOCOL"
         except OSError as exc:
             if not self.stop_event.is_set():
-                print(f"\n[connection lost: {exc}]")
+                print(f"\n[connection lost: {_sanitize_terminal_text(exc)}]")
         finally:
             # Wakes the command controller even when no one types another
             # console line after the receive side dies.
@@ -312,19 +354,23 @@ class ClientSession:
         message_type = msg["type"]
         if message_type == "AUTH_SUCCESS":
             self.identity = msg["id"]
-            print(f"* you are {msg['id']}")
+            print(f"* you are {_sanitize_terminal_text(msg['id'])}")
             self.authenticated.set()
             self.auth_complete.set()
         elif message_type == "AUTH_FAILED":
             self.auth_error = msg["detail"]
             self.auth_code = msg["code"]
-            print(f"! {msg['code']}: {msg['detail']}")
+            print(f"! {_sanitize_terminal_text(msg['code'])}: "
+                  f"{_sanitize_terminal_text(msg['detail'])}")
             self.auth_complete.set()
             self.stop_event.set()
         elif message_type == "CLIENT_LIST":
             with self._state_lock:
                 self._clients[:] = msg["clients"]
-            print(f"* online: {', '.join(msg['clients'])}")
+            print("* online: " + ", ".join(
+                _sanitize_terminal_text(client_id)
+                for client_id in msg["clients"]
+            ))
         elif message_type == "DM":
             with self._state_lock:
                 self._counter += 1
@@ -340,7 +386,8 @@ class ClientSession:
 
             if msg["reply_to"]:
                 if original is None:
-                    print(f"    > [original missing: {msg['reply_to']}]")
+                    print("    > [original missing: "
+                          f"{_sanitize_terminal_text(msg['reply_to'])}]")
                 else:
                     original_sender = original.get("from")
                     author = (
@@ -348,8 +395,10 @@ class ClientSession:
                         if original_sender in (None, self.identity)
                         else original_sender
                     )
-                    print(f"    > {author}: {original['body']}")
-            print(f"[{number}] {msg['from']}: {msg['body']}")
+                    print(f"    > {_sanitize_terminal_text(author)}: "
+                          f"{_sanitize_terminal_text(original['body'])}")
+            print(f"[{number}] {_sanitize_terminal_text(msg['from'])}: "
+                  f"{_sanitize_terminal_text(msg['body'])}")
 
             # Displaying the DM is the definition of "read" in this terminal
             # client.  The same locked helper used by commands sends its ACK.
@@ -361,7 +410,8 @@ class ClientSession:
             # user typing a command.
             self.send(make_pong_response(msg["ping_id"]))
         elif message_type == "ERROR":
-            print(f"! {msg['code']}: {msg['detail']}")
+            print(f"! {_sanitize_terminal_text(msg['code'])}: "
+                  f"{_sanitize_terminal_text(msg['detail'])}")
             self.auth_code = msg["code"]
             if not self.authenticated.is_set():
                 self.auth_error = msg["detail"]
@@ -383,8 +433,10 @@ class ClientSession:
             ):
                 _print_receipt(
                     "    [!] duplicate attempt rejected "
-                    f"({msg['code']}: {msg['detail']}; message "
-                    f"{msg['msg_id']} remains {record['outcome'].lower()})"
+                    f"({_sanitize_terminal_text(msg['code'])}: "
+                    f"{_sanitize_terminal_text(msg['detail'])}; message "
+                    f"{_sanitize_terminal_text(msg['msg_id'])} remains "
+                    f"{record['outcome'].lower()})"
                 )
             return
         if outcome == "ACCEPTED":
@@ -394,17 +446,20 @@ class ClientSession:
         elif outcome == "READ":
             receipt = f"[{_receipt_marker(2)}] read"
         else:
-            receipt = f"[!] failed ({msg['code']}: {msg['detail']})"
+            receipt = (f"[!] failed ({_sanitize_terminal_text(msg['code'])}: "
+                       f"{_sanitize_terminal_text(msg['detail'])})")
+        msg_id = _sanitize_terminal_text(msg["msg_id"])
         if record is None:
-            _print_receipt(f"    {receipt} (message {msg['msg_id']})")
+            _print_receipt(f"    {receipt} (message {msg_id})")
         else:
             suffix = (
                 f" — .retry {record['number']}"
                 if outcome in RETRYABLE_OUTCOMES
                 else ""
             )
-            _print_receipt(f"    {receipt} (message {msg['msg_id']} -> "
-                           f"{record['to']}: {record['body']}){suffix}")
+            _print_receipt(f"    {receipt} (message {msg_id} -> "
+                           f"{_sanitize_terminal_text(record['to'])}: "
+                           f"{_sanitize_terminal_text(record['body'])}){suffix}")
 
 
 def _read_input(lines: queue.Queue[str], stop_event: threading.Event) -> None:
@@ -514,7 +569,7 @@ class ClientController:
         try:
             sock = self._connect(self.host, self.port, self.use_tls, self.cafile)
         except (OSError, ProtocolError) as exc:
-            print(f"! connection error: {exc}")
+            print(f"! connection error: {_sanitize_terminal_text(exc)}")
             return self.reconnect
 
         session = ClientSession(sock, self.history)
@@ -533,7 +588,7 @@ class ClientController:
             self.policy.note_online()
             self._run_commands(session)
         except (OSError, ProtocolError) as exc:
-            print(f"! connection error: {exc}")
+            print(f"! connection error: {_sanitize_terminal_text(exc)}")
         finally:
             session.stop_event.set()
             self._shutdown_socket(sock)
@@ -570,9 +625,11 @@ class ClientController:
     def _mark_in_flight_unknown(self) -> None:
         for record in self.history.mark_unknown():
             _print_receipt(
-                f"    [?] unknown (message {record['id']} -> {record['to']}: "
-                f"{record['body']}) — outcome lost with the connection; "
-                f".retry {record['number']} sends a new message"
+                f"    [?] unknown (message {_sanitize_terminal_text(record['id'])}"
+                f" -> {_sanitize_terminal_text(record['to'])}: "
+                f"{_sanitize_terminal_text(record['body'])}) — outcome lost "
+                f"with the connection; .retry {record['number']} sends a new "
+                "message"
             )
 
     @staticmethod
@@ -661,8 +718,9 @@ class ClientController:
         if record["to"] not in session.roster():
             # Recipient ids are connection-scoped: after a reconnect the old id
             # may belong to nobody, or worse, to somebody else.
-            print(f"! {record['to']} is not connected now — "
-                  f"resend with: .msg <id> {record['body']}")
+            print(f"! {_sanitize_terminal_text(record['to'])} is not connected "
+                  f"now — resend with: .msg <id> "
+                  f"{_sanitize_terminal_text(record['body'])}")
             return
         # A retry is a new message, never a duplicate of the original id.
         session.send(make_dm_request(record["to"], record["body"]))

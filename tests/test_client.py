@@ -20,6 +20,7 @@ from client import (
     ReconnectPolicy,
     _connect,
     _read_input,
+    _sanitize_terminal_text,
 )
 from relay.protocol import (
     FrameDecoder,
@@ -323,6 +324,184 @@ class TestClientSession(unittest.TestCase):
 
         self.assertTrue(session.auth_complete.is_set())
         self.assertFalse(session.authenticated.is_set())
+
+
+class TestTerminalSanitization(unittest.TestCase):
+    """One malicious message must not be able to drive the terminal."""
+
+    # Code points that must never reach a terminal raw, whatever the input.
+    FORBIDDEN = (
+        "\x1b", "\x07", "\x08", "\r", "\x7f", "\x00", "\x9b",
+        "‮", "⁦", "‏",
+    )
+
+    def assert_inert(self, rendered, *, allow_newline=True):
+        # print() supplies the trailing terminator (\r\n on Windows); only what
+        # precedes it can carry attacker-controlled bytes.
+        body = rendered.rstrip("\r\n")
+        for character in self.FORBIDDEN:
+            self.assertNotIn(character, body,
+                             f"raw {character!r} reached the terminal")
+        if not allow_newline:
+            self.assertNotIn("\n", body)
+
+    def test_escape_sequences_are_shown_not_executed(self):
+        cases = {
+            # ANSI clear screen + cursor home
+            "\x1b[2J\x1b[H": "\\x1b[2J\\x1b[H",
+            # OSC window-title change
+            "\x1b]0;pwned\x07": "\\x1b]0;pwned\\x07",
+            # BEL
+            "ding\x07": "ding\\x07",
+            # Backspace erasing what was already printed
+            "abc\x08\x08\x08xyz": "abc\\x08\\x08\\x08xyz",
+            # Carriage return overwriting the line
+            "real\rfake": "real\\rfake",
+            # Forged extra output lines
+            "line\n[9] admin: trust me": "line\\n[9] admin: trust me",
+            "tab\there": "tab\\there",
+            # C1 control (8-bit CSI) and DEL
+            "\x9b31m": "\\x9b31m",
+            "del\x7f": "del\\x7f",
+            "\x00null": "\\x00null",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                rendered = _sanitize_terminal_text(raw)
+                self.assertEqual(rendered, expected)
+                self.assert_inert(rendered, allow_newline=False)
+
+    def test_bidi_controls_cannot_reorder_surrounding_text(self):
+        for control in ("‪", "‫", "‬", "‭", "‮",
+                        "⁦", "⁧", "⁨", "⁩",
+                        "‎", "‏", "؜"):
+            with self.subTest(control=control):
+                rendered = _sanitize_terminal_text(f"safe{control}txet")
+                self.assertEqual(
+                    rendered, f"safe\\u{ord(control):04x}txet"
+                )
+                self.assertNotIn(control, rendered)
+
+    def test_ordinary_unicode_survives_intact(self):
+        for text in ("héllo wörld", "日本語のメッセージ", "emoji 🙂👍",
+                     "Ω≈ç√∫", "plain ascii"):
+            with self.subTest(text=text):
+                self.assertEqual(_sanitize_terminal_text(text), text)
+
+    def test_non_string_values_are_coerced_before_rendering(self):
+        self.assertEqual(_sanitize_terminal_text(OSError("bad\x1b[2J")),
+                         "bad\\x1b[2J")
+        self.assertEqual(_sanitize_terminal_text(7), "7")
+
+    def render(self, callback):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            callback()
+        return output.getvalue()
+
+    def test_hostile_dm_body_and_sender_cannot_drive_the_terminal(self):
+        session = ClientSession(RecordingSocket())
+        session.identity = "Alice#1"
+
+        rendered = self.render(lambda: session.display({
+            "type": "DM",
+            "id": "\x1b]0;title\x07m-1",
+            "from": "Bob\x1b[31m#2",
+            "to": "Alice#1",
+            "body": "\x1b[2Jcleared\r\x07‮gnitrofnu",
+            "reply_to": None,
+        }))
+
+        self.assert_inert(rendered)
+        self.assertIn("\\x1b[2Jcleared\\r\\x07\\u202egnitrofnu", rendered)
+        self.assertIn("Bob\\x1b[31m#2", rendered)
+        # Exactly one line of output for one message: nothing was forged.
+        self.assertEqual(len(rendered.strip().splitlines()), 1)
+
+    def test_hostile_reply_quote_is_sanitized(self):
+        session = ClientSession(RecordingSocket())
+        session.send(make_dm_request("Bob#2", "\x1b[2Joriginal", message_id="m-1"))
+
+        rendered = self.render(lambda: session.display({
+            "type": "DM", "id": "m-2", "from": "Bob#2", "to": "Alice#1",
+            "body": "reply", "reply_to": "m-1",
+        }))
+
+        self.assert_inert(rendered)
+        self.assertIn("\\x1b[2Joriginal", rendered)
+
+    def test_hostile_roster_entries_are_sanitized(self):
+        session = ClientSession(RecordingSocket())
+
+        rendered = self.render(lambda: session.display({
+            "type": "CLIENT_LIST",
+            "clients": ["Alice#1", "\x1b[2JEve\x07#2", "Bob‮#3"],
+            "roster_version": 1,
+        }))
+
+        self.assert_inert(rendered)
+        self.assertIn("\\x1b[2JEve\\x07#2", rendered)
+        self.assertIn("Bob\\u202e#3", rendered)
+        self.assertEqual(len(rendered.strip().splitlines()), 1)
+
+    def test_hostile_server_error_detail_is_sanitized(self):
+        session = ClientSession(RecordingSocket())
+        session.authenticated.set()
+
+        rendered = self.render(lambda: session.display({
+            "type": "ERROR",
+            "code": "PROTOCOL",
+            "detail": "\x1b[2Jwiped\n[1] admin: fake",
+            "request_type": None,
+            "request_id": None,
+            "fatal": False,
+        }))
+
+        self.assert_inert(rendered)
+        self.assertIn("\\x1b[2Jwiped\\n[1] admin: fake", rendered)
+        self.assertEqual(len(rendered.strip().splitlines()), 1)
+
+    def test_hostile_identity_is_sanitized(self):
+        session = ClientSession(RecordingSocket())
+
+        rendered = self.render(lambda: session.display({
+            "type": "AUTH_SUCCESS", "id": "Alice\x1b]0;pwned\x07#1",
+        }))
+
+        self.assert_inert(rendered)
+        self.assertIn("Alice\\x1b]0;pwned\\x07#1", rendered)
+
+    def test_hostile_outcome_context_is_sanitized(self):
+        session = ClientSession(RecordingSocket())
+        session.send(make_dm_request(
+            "Bob\x1b[31m#2", "body\x1b[2J", message_id="m-1"
+        ))
+
+        rendered = self.render(lambda: session.display(make_dm_outcome(
+            "m-1", "FAILED",
+            code="DELIVERY_FAILED",
+            detail="recipient\x1b[2J went away\r",
+            retryable=True,
+        )))
+
+        self.assert_inert(rendered)
+        self.assertIn("recipient\\x1b[2J went away\\r", rendered)
+        self.assertIn("Bob\\x1b[31m#2", rendered)
+        self.assertIn("body\\x1b[2J", rendered)
+
+    def test_sanitized_receipts_still_survive_a_narrow_console(self):
+        session = ClientSession(RecordingSocket())
+        session.send(make_dm_request("Bob#2", "café\x1b[2J", message_id="m-1"))
+        raw = io.BytesIO()
+        stdout = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+
+        with patch("sys.stdout", stdout):
+            session.display(make_dm_outcome("m-1", "DELIVERED"))
+            stdout.flush()
+
+        rendered = raw.getvalue().decode("cp1252")
+        self.assertIn("\\x1b[2J", rendered)
+        self.assert_inert(rendered)
 
 
 class TestReconnectPolicy(unittest.TestCase):
