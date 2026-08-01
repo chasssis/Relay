@@ -61,6 +61,35 @@ FORBIDDEN_FIELDS = frozenset({
 CATEGORIES = frozenset({
     "server", "connection", "auth", "dm", "heartbeat", "protocol", "fault",
 })
+
+# Every ``category.name`` pair the server can publish. This is the source of
+# truth for the catalog in docs/security.md; parity is tested in both
+# directions, and a scan plus behavioural tests pin the publish call sites to
+# this set so a new event cannot ship undocumented. ``publish()`` does not
+# reject unknown names — the publish path must never fail — so the enforcement
+# lives in the tests.
+EVENT_NAMES = frozenset({
+    "server.started",
+    "server.insecure_mode",
+    "connection.accepted",
+    "connection.disconnected",
+    "auth.authenticated",
+    "auth.failed",
+    # The audit mirror republishes JSONL audit events under their audit names.
+    "auth.auth_success",
+    "auth.auth_failure",
+    "auth.auth_lockout",
+    "auth.auth_locked",
+    "dm.accepted",
+    "dm.delivered",
+    "dm.read",
+    "dm.failed",
+    "protocol.error",
+    "heartbeat.rtt",
+    "heartbeat.timeout",
+    "fault.armed",
+    "fault.injected",
+})
 SEVERITIES = frozenset({"info", "warning", "error"})
 
 _ASSET_TYPES = {

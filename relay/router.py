@@ -646,6 +646,21 @@ class Router:
                 detail=detail,
                 retryable=True,
             ))
+            # The rejection paths (duplicate id, unknown recipient) publish
+            # through ordinary dispatch, but this path sends the outcome
+            # directly — without this, a genuine or injected delivery failure
+            # is invisible on the dashboard, which is exactly the event the
+            # failure-evidence run exists to capture.
+            self._observe(
+                "dm", "failed",
+                msg_id=msg_id, outcome="FAILED",
+                code=CODE_DELIVERY_FAILED,
+                detail=detail,
+                identity=recipient_id,
+                connection_id=recipient.connection_id,
+                transport=recipient.transport,
+                severity="error",
+            )
         if removed:
             self._broadcast_client_list()
 

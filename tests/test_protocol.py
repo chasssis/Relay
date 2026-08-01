@@ -1,3 +1,4 @@
+import re
 import struct
 import unittest
 from datetime import datetime, timezone
@@ -375,6 +376,19 @@ class TestCorrelationAndCodes(unittest.TestCase):
         for code in WIRE_ERROR_CODES:
             with self.subTest(code=code):
                 self.assertIn(f"`{code}`", specification)
+
+        # Two-sided on purpose: the check above alone is the one-sided parity
+        # shape this project has already caught — a code removed from the
+        # source but still documented could never fail it. The doc's catalog
+        # is the bulleted list between this heading and the example frame.
+        marker = "Wire code catalog:"
+        self.assertIn(marker, specification)
+        catalog = specification.split(marker, 1)[1].split("```", 1)[0]
+        documented = set(re.findall(r"`([A-Z][A-Z_]+)`", catalog))
+        self.assertEqual(
+            documented, WIRE_ERROR_CODES,
+            "the documented wire-code catalog does not match WIRE_ERROR_CODES",
+        )
 
 
 if __name__ == "__main__":

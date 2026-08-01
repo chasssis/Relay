@@ -1,16 +1,20 @@
 """Observability hub and its loopback-only, read-only HTTP/SSE front end."""
 import builtins
 import json
+import re
 import socket
 import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
+from pathlib import Path
 from unittest.mock import patch
 
 import relay.observability
-from relay.protocol import make_ack_read_request
+from relay.auth import AUDIT_EVENTS
+from relay.faults import OneShotDeliveryFailure
+from relay.protocol import DM_OUTCOMES, make_ack_read_request
 from relay.registry import ClientRegistry, ClientSession
 from relay.router import Router
 from relay.store import MessageStore
@@ -18,6 +22,7 @@ from tests.helpers import AllowAllAuthenticator, auth_message
 
 from relay.observability import (
     EVENT_FIELDS,
+    EVENT_NAMES,
     FORBIDDEN_FIELDS,
     MAX_EVENT_DETAIL,
     MAX_EVENTS,
@@ -325,13 +330,13 @@ class TestRouterIntegration(unittest.TestCase):
             observability=self.hub,
         )
 
-    def session(self):
-        session = FakeSession()
+    def session(self, factory=FakeSession):
+        session = factory()
         self.router.note_connection_opened(session)
         return session
 
-    def join(self, name):
-        session = self.session()
+    def join(self, name, factory=FakeSession):
+        session = self.session(factory)
         self.router.handle(session, auth_message(name))
         return session
 
@@ -417,6 +422,35 @@ class TestRouterIntegration(unittest.TestCase):
         self.assertEqual(counters["outcome.FAILED"], 1)
         self.assertNotIn("unreachable", json.dumps(self.hub.snapshot()))
 
+    def test_a_genuine_delivery_failure_publishes_a_dm_failed_event(self):
+        """The delivery-failure path must be visible on the dashboard.
+
+        The test above exercises *rejection* (unknown recipient), which flows
+        through the ordinary dispatch path. A delivery that genuinely fails at
+        the recipient's transport goes through ``_delivery_failed`` instead —
+        the path the fault injector drives, and the one the evidence run must
+        capture — so its event has to be published there explicitly.
+        """
+        alice = self.join("Alice")
+        bob = self.join("Bob", TestEventCatalog.ClosingFakeSession)
+        bob.close()
+
+        self.router.handle(alice, {
+            "type": "DM", "id": "m-1", "to": bob.id,
+            "body": "never arrives", "reply_to": None,
+        })
+
+        events = [e for e in self.hub.snapshot()["events"]
+                  if (e["category"], e["name"]) == ("dm", "failed")]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["msg_id"], "m-1")
+        self.assertEqual(events[0]["outcome"], "FAILED")
+        self.assertEqual(events[0]["code"], "DELIVERY_FAILED")
+        self.assertEqual(
+            self.hub.snapshot()["counters"]["outcome.FAILED"], 1
+        )
+        self.assertNotIn("never arrives", json.dumps(self.hub.snapshot()))
+
     def test_heartbeat_timeout_and_rtt_are_published_as_metadata(self):
         session = self.join("Alice")
 
@@ -471,6 +505,137 @@ class TestRouterIntegration(unittest.TestCase):
 
         self.assertIsNotNone(session.id or True)
         self.assertEqual(router.registry.ids(), [])
+
+
+class TestEventCatalog(unittest.TestCase):
+    """`EVENT_NAMES` must match the code and the documentation exactly.
+
+    Three enforcement layers, because each alone is vacuous somewhere: the
+    behavioural test proves the real router emits catalogued names on real
+    traffic; the source scan catches a new publish call site shipping an
+    uncatalogued name; and the documentation parity test is two-sided, so a
+    stale documented event fails it just as loudly as an undocumented one.
+    """
+
+    PUBLISH_SITE = re.compile(
+        r'(?:\.publish|\b_observe)\(\s*"(\w+)",\s*"(\w+)"'
+    )
+
+    def production_sources(self):
+        root = Path(__file__).resolve().parents[1]
+        return [root / "server.py", *sorted((root / "relay").glob("*.py"))]
+
+    class ClosingFakeSession(FakeSession):
+        """Refuses writes once closed, as the injector's real target would."""
+
+        def __init__(self):
+            super().__init__()
+            self.closed = False
+
+        def _send_wire(self, msg):
+            if self.closed:
+                raise OSError("socket closed")
+            super()._send_wire(msg)
+
+        def _close_wire(self):
+            self.closed = True
+
+    def test_the_real_router_publishes_only_catalogued_events(self):
+        hub = ObservabilityHub()
+        router = Router(
+            ClientRegistry(), MessageStore(), AllowAllAuthenticator(),
+            observability=hub,
+        )
+
+        def join(name, factory=FakeSession):
+            session = factory()
+            router.note_connection_opened(session)
+            router.handle(session, auth_message(name))
+            return session
+
+        denied = FakeSession()
+        router.note_connection_opened(denied)
+        bad = auth_message("Mallory")
+        bad["password"] = "wrong password"
+        router.handle(denied, bad)
+
+        alice, bob = join("Alice"), join("Bob")
+        router.handle(alice, {
+            "type": "DM", "id": "m-1", "to": bob.id,
+            "body": "hello", "reply_to": None,
+        })
+        router.handle(bob, make_ack_read_request("m-1"))
+        router.note_protocol_error(alice, "PROTOCOL", "bad frame")
+        router.note_heartbeat_rtt(alice, 3.25)
+        router.heartbeat_timeout(alice, ping_id="p-1")
+
+        router.faults = OneShotDeliveryFailure(1)
+        carol = join("Carol", self.ClosingFakeSession)
+        router.handle(bob, {
+            "type": "DM", "id": "m-2", "to": carol.id,
+            "body": "injected", "reply_to": None,
+        })
+        router.disconnect(bob)
+
+        published = {f"{e['category']}.{e['name']}"
+                     for e in hub.snapshot()["events"]}
+        self.assertLessEqual(published, EVENT_NAMES)
+        # The drive above must actually cover the router's half of the catalog,
+        # or this test approves whatever happens to be emitted.
+        self.assertLessEqual({
+            "connection.accepted", "connection.disconnected",
+            "auth.authenticated", "auth.failed",
+            "dm.accepted", "dm.delivered", "dm.read", "dm.failed",
+            "protocol.error", "heartbeat.rtt", "heartbeat.timeout",
+            "fault.injected",
+        }, published)
+
+    def test_the_catalog_is_exactly_what_the_source_can_emit(self):
+        sites = []
+        for source in self.production_sources():
+            sites.extend(self.PUBLISH_SITE.findall(
+                source.read_text(encoding="utf-8")
+            ))
+        self.assertGreaterEqual(
+            len(sites), 12,
+            "the publish-site scan found too few call sites; the pattern "
+            "no longer matches the code",
+        )
+        literal = {f"{category}.{name}" for category, name in sites}
+        self.assertLessEqual(literal, EVENT_NAMES)
+
+        # The two dynamic sites: the router publishes DM outcomes by name, and
+        # the server's audit mirror republishes every audit event. Together
+        # with the literal sites they must reconstruct the catalog exactly —
+        # an orphan catalog entry nothing can emit fails here.
+        emittable = (
+            literal
+            | {f"dm.{outcome.lower()}" for outcome in DM_OUTCOMES}
+            | {f"auth.{event}" for event in AUDIT_EVENTS}
+        )
+        self.assertEqual(emittable, EVENT_NAMES)
+
+    def test_event_catalog_matches_security_documentation_both_ways(self):
+        documentation = (
+            Path(__file__).resolve().parents[1] / "docs" / "security.md"
+        ).read_text(encoding="utf-8")
+        header = "## Observability event catalog"
+        self.assertIn(header, documentation,
+                      "docs/security.md has no observability event catalog")
+        section = documentation.split(header, 1)[1].split("\n## ", 1)[0]
+
+        for name in EVENT_NAMES:
+            with self.subTest(direction="code->doc", event=name):
+                self.assertIn(f"`{name}`", section)
+
+        categories = "|".join(sorted(relay.observability.CATEGORIES))
+        documented = set(re.findall(
+            rf"`((?:{categories})\.[a-z_]+)`", section
+        ))
+        self.assertEqual(
+            documented, EVENT_NAMES,
+            "the documented catalog names an event the code cannot emit",
+        )
 
 
 class TestLoopbackOnly(unittest.TestCase):

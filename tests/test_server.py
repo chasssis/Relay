@@ -386,5 +386,42 @@ class TestServerStartup(unittest.TestCase):
         serve_tcp.assert_not_called()
 
 
+class TestAuditMirror(unittest.TestCase):
+    """The audit sink republishes every audit event under a catalogued name.
+
+    ``_audit_sink`` publishes ``auth.<audit event>`` with a *dynamic* name, so
+    the static publish-site scan in tests/test_observability.py cannot see it.
+    This drives the real sink with every member of ``AUDIT_EVENTS`` and pins
+    what reaches the hub — including that the canonical username is mirrored
+    (that is deliberate and documented; the JSONL audit log records it too)
+    while the password never can be.
+    """
+
+    def test_every_audit_event_mirrors_to_a_catalogued_hub_event(self):
+        import tempfile
+        from pathlib import Path
+
+        from relay.auth import AUDIT_EVENTS
+        from relay.observability import EVENT_NAMES, ObservabilityHub
+
+        hub = ObservabilityHub()
+        with tempfile.TemporaryDirectory() as directory:
+            sink = server._audit_sink(Path(directory) / "audit.jsonl", hub)
+            for event in sorted(AUDIT_EVENTS):
+                sink(event, "alice", "127.0.0.1:5000")
+
+        published = hub.snapshot()["events"]
+        names = {f"{e['category']}.{e['name']}" for e in published}
+        self.assertEqual(names, {f"auth.{e}" for e in sorted(AUDIT_EVENTS)})
+        self.assertLessEqual(names, EVENT_NAMES)
+        for event in published:
+            self.assertEqual(event["identity"], "alice")
+        severities = {e["name"]: e["severity"] for e in published}
+        self.assertEqual(severities["auth_success"], "info")
+        for name, severity in severities.items():
+            if name != "auth_success":
+                self.assertEqual(severity, "warning", name)
+
+
 if __name__ == "__main__":
     unittest.main()

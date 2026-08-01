@@ -111,6 +111,28 @@ renders identically to a real ESC. This is cosmetic — neither can break a line
 or forge output — so no attempt is made to distinguish them.
 
 
+## Authentication audit events
+
+Every authentication attempt produces exactly one audit event, appended to the
+JSONL audit log (`--audit-log`, default `logs/security.jsonl`) as one line:
+`timestamp_utc`, `event`, `username` (canonical), and `peer`. Passwords and
+message bodies never appear in an audit record. The catalog — the source of
+truth is `AUDIT_EVENTS` in `relay/auth.py`, and a parity test keeps this table
+matching it in both directions:
+
+| Event | Emitted when |
+|---|---|
+| `auth_success` | Credentials verified; the account's failure count resets. |
+| `auth_failure` | Wrong credentials, below the lockout threshold. |
+| `auth_lockout` | The failure that reaches the threshold and starts the lockout window. |
+| `auth_locked` | Any attempt — right or wrong password — while the account's lockout window is active. |
+
+Lockout is per-username, in memory, and resets with the process. When the
+observability dashboard is enabled, each audit event is mirrored to it under
+the `auth` category with the same name, carrying the canonical username as
+`identity` — the same disclosure the JSONL log already makes, and never the
+password.
+
 ## Read-only observability dashboard
 
 Disabled by default. `--observe-port PORT` starts a second listener that serves
@@ -145,7 +167,9 @@ payloads are structurally excluded rather than filtered case by case, and error
 detail is truncated. What it does show is operational metadata: internal
 connection ids, public `username#NNNN` identities, transports, ages, heartbeat
 RTT, connection state, last outbound sequence, and counts by outcome and code.
-A failed authentication publishes no username at all.
+The router's own failed-authentication event carries no username; the audit
+mirror does republish audit events with the canonical username (see the audit
+catalog above), which is the same disclosure the JSONL audit log already makes.
 
 **Bounds.** At most 200 recent events are retained and at most five concurrent
 SSE viewers are accepted; a sixth gets 503. The publish path performs no I/O and
@@ -166,6 +190,36 @@ local-forward such as `-L 9999:127.0.0.1:12002`, after which the browser sends
 `Host: 127.0.0.1:9999`. Pinning the bound port would refuse exactly the
 legitimate user the guard protects.
 
+
+## Observability event catalog
+
+Every event the server can publish to the dashboard, by `category.name`. The
+source of truth is `EVENT_NAMES` in `relay/observability.py`; a parity test
+keeps this table matching it in both directions, a source scan keeps the
+publish call sites inside the catalog, and behavioural tests prove the router
+emits these names on real traffic.
+
+| Event | Severity | Meaning |
+|---|---|---|
+| `server.started` | info | The dashboard listener is up; `detail` records the port. |
+| `server.insecure_mode` | warning/error | Plaintext mode is active — warning on loopback, error under the dangerous remote override. |
+| `connection.accepted` | info | A transport accepted a connection, before authentication. |
+| `connection.disconnected` | info | A connection ended; exactly once per connection, including pre-auth. |
+| `auth.authenticated` | info | A session authenticated and joined the roster; `identity` is its `username#NNNN`. |
+| `auth.failed` | warning | An AUTH attempt failed at the router. Carries the generic code and **no username**. |
+| `auth.auth_success` | info | Audit mirror of the JSONL record; `identity` is the canonical username. |
+| `auth.auth_failure` | warning | Audit mirror; wrong credentials below the lockout threshold. |
+| `auth.auth_lockout` | warning | Audit mirror; the failure that started a lockout window. |
+| `auth.auth_locked` | warning | Audit mirror; an attempt against a locked account. |
+| `dm.accepted` | info | A DM was validated and retained; `msg_id` only, never the body. |
+| `dm.delivered` | info | The recipient transport write completed. |
+| `dm.read` | info | The recipient client reported displaying the message. |
+| `dm.failed` | error | Terminal DM failure — rejection or delivery failure — with its stable code. |
+| `protocol.error` | warning | A protocol violation, from the router or reported by a transport. |
+| `heartbeat.rtt` | info | A PONG round-trip was measured; metadata only, never the ping id. |
+| `heartbeat.timeout` | warning | A heartbeat deadline expired and the session was evicted. |
+| `fault.armed` | warning | The one-shot fault injector was armed at startup (loopback only). |
+| `fault.injected` | warning | The one-shot delivery fault fired; `msg_id` names the affected DM. |
 
 ## Bounded write deadline
 
@@ -230,6 +284,46 @@ sizing the deadline should account for that. Making one roster event bounded
 independently of N would require concurrent or queued roster delivery, which
 is a larger change to the tested global-lock/I-O separation than this fix was
 scoped to make.
+
+## Residual risks
+
+What remains open by design or by scope, consolidated from the threat table
+and the accepted-limitation notes above. Each is a documented decision, not an
+oversight.
+
+- **Local observability users are trusted.** The dashboard has no
+  authentication; anyone with loopback access or an SSH forward sees
+  identities, connection ids, and counters. That is the entire access-control
+  model, chosen over inventing a remote admin-auth system.
+- **An accepted message can become indeterminate.** If the sender's connection
+  fails before a terminal outcome arrives, the client marks the message
+  `UNKNOWN` and never resends it automatically; the explicit `.retry` (or the
+  browser retry button) creates a new message ID. Avoiding accidental
+  duplicates is valued over transparent resend.
+- **In-memory state is lost on server restart.** Roster, message store,
+  delivery state, and lockout counters all reset with the process. There is no
+  persistence layer and no replay ledger, so a message ID evicted from the
+  bounded store could in principle be reused.
+- **No end-to-end encryption and no offline delivery.** TLS protects each hop;
+  the server itself decrypts, routes, and is trusted. A message to an offline
+  user fails rather than queues.
+- **Reconnect is a new identity, not a resumed session.** Peer ids are
+  connection-scoped `username#NNNN` values; a reconnect reauthenticates and
+  receives a fresh one. Commands typed during backoff execute against the next
+  connection generation — mitigated by the roster guards on `.msg`, `.reply`,
+  and `.retry`, which refuse a recipient absent from the current roster.
+- **Roster convergence under multiple stalled writers is O(K·N).** The write
+  deadline bounds one write, not one roster event; K stalled recipients cost
+  up to K nested walks before the roster settles (see "Bounded write
+  deadline").
+- **Terminal escaping is visible but not injective**, and non-bidi invisible
+  format characters pass through. Safe while `USERNAME_RE` stays
+  `^[A-Za-z0-9_-]{1,32}$`; widening the username character set invalidates
+  that reasoning (see "What is deliberately not escaped").
+- **No per-client rate limiting.** Frame, field, and roster bounds cap the
+  size of any single input, but a client may send many maximum-size valid
+  messages; the thread-per-connection design is not sized for adversarial
+  load.
 
 ## Security assumptions
 

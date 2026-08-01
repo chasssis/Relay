@@ -26,6 +26,17 @@ _DUMMY_SALT = b"relay-auth-dummy"
 
 AuditSink = Callable[[str, str, str | None], None]
 
+# Every event name the Authenticator can hand to an audit sink. The catalog in
+# docs/security.md and the observability audit mirror are validated against
+# this set, and a behavioural test asserts the Authenticator can produce each
+# member and nothing else.
+AUDIT_EVENTS = frozenset({
+    "auth_success",
+    "auth_failure",
+    "auth_lockout",
+    "auth_locked",
+})
+
 
 def normalize_username(username: str) -> str:
     """Validate and canonicalize a username for lookup and display."""

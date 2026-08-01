@@ -1,10 +1,12 @@
 import json
+import re
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 
 from relay.auth import (
+    AUDIT_EVENTS,
     Authenticator,
     JsonAuditLog,
     PasswordStore,
@@ -175,6 +177,61 @@ class TestAuthenticator(unittest.TestCase):
         authenticator.authenticate("alice", "correct horse battery staple")
 
         self.assertEqual(events, ["auth_lockout", "auth_locked", "auth_success"])
+
+
+class TestAuditEventCatalog(unittest.TestCase):
+    """The catalog constant, the code, and the documentation must agree.
+
+    A catalog nobody enforces is a comment. The first test pins the constant
+    to what the Authenticator actually emits — each member is produced by a
+    real authentication outcome, and nothing outside the catalog is ever
+    emitted. The parity test is two-sided on purpose: one-sided parity (every
+    code appears in the doc) is the vacuous-test shape this project has
+    already caught, because a stale documented name can never fail it.
+    """
+
+    def test_the_authenticator_emits_exactly_the_catalogued_events(self):
+        clock = FakeClock()
+        events = []
+        authenticator = Authenticator(
+            PasswordStore.from_passwords({
+                "alice": "correct horse battery staple",
+            }),
+            max_failures=2,
+            lockout_seconds=10,
+            clock=clock,
+            audit=lambda event, username, peer: events.append(event),
+        )
+
+        authenticator.authenticate("alice", "correct horse battery staple")
+        authenticator.authenticate("alice", "wrong password")
+        authenticator.authenticate("alice", "wrong password")   # locks
+        authenticator.authenticate("alice", "correct horse battery staple")
+
+        self.assertEqual(
+            events,
+            ["auth_success", "auth_failure", "auth_lockout", "auth_locked"],
+        )
+        self.assertEqual(set(events), AUDIT_EVENTS)
+
+    def test_audit_catalog_matches_security_documentation_both_ways(self):
+        documentation = (
+            Path(__file__).resolve().parents[1] / "docs" / "security.md"
+        ).read_text(encoding="utf-8")
+        header = "## Authentication audit events"
+        self.assertIn(header, documentation,
+                      "docs/security.md has no audit event catalog section")
+        section = documentation.split(header, 1)[1].split("\n## ", 1)[0]
+
+        for event in AUDIT_EVENTS:
+            with self.subTest(direction="code->doc", event=event):
+                self.assertIn(f"`{event}`", section)
+
+        documented = set(re.findall(r"`(auth_[a-z_]+)`", section))
+        self.assertEqual(
+            documented, AUDIT_EVENTS,
+            "the documented catalog names an event the code cannot emit",
+        )
 
 
 class TestJsonAuditLog(unittest.TestCase):
