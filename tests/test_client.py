@@ -5,7 +5,7 @@ import struct
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import client
 from client import (
@@ -864,7 +864,7 @@ class TestClientController(unittest.TestCase):
         produced = []
         holder = {}
 
-        def connect(host, port, use_tls, cafile):
+        def connect(host, port, use_tls, cafile, **kwargs):
             if not sockets:
                 if stop_when_empty:
                     # End the process instead of backing off forever; the
@@ -1223,3 +1223,64 @@ class TestInsecureGate(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("requires --insecure", err)
         controller.assert_not_called()
+
+
+class TestPeerRecheck(unittest.TestCase):
+    """Mirror of the server's post-bind check, on the side that leaks a password.
+
+    The server's TOCTOU exposes a service; this one would send a plaintext
+    password to a host the user believed was loopback. DNS can move between the
+    argument check in main() and the connect.
+    """
+
+    def connect(self, peer, **kwargs):
+        sock = MagicMock()
+        sock.getpeername.return_value = (peer, 12000)
+        with patch("socket.create_connection", return_value=sock):
+            return sock, client._connect(
+                "relay.example.com", 12000, False, "unused", **kwargs
+            )
+
+    def test_a_non_loopback_peer_is_refused(self):
+        with self.assertRaises(client.InsecurePeerError) as raised:
+            self.connect("10.0.0.5", require_loopback_peer=True)
+
+        self.assertIn("non-loopback peer", str(raised.exception))
+
+    def test_the_refusal_happens_before_any_byte_is_written(self):
+        # Ordering is the whole point: aborting after the AUTH frame would
+        # already have leaked the password.
+        sock = MagicMock()
+        sock.getpeername.return_value = ("10.0.0.5", 12000)
+        with patch("socket.create_connection", return_value=sock):
+            with self.assertRaises(client.InsecurePeerError):
+                client._connect("h", 1, False, "x", require_loopback_peer=True)
+
+        sock.sendall.assert_not_called()
+        sock.send.assert_not_called()
+        sock.close.assert_called_once()
+
+    def test_a_loopback_peer_is_accepted(self):
+        for peer in ("127.0.0.1", "127.0.0.53", "::1"):
+            with self.subTest(peer=peer):
+                _, result = self.connect(peer, require_loopback_peer=True)
+                self.assertIsNotNone(result)
+
+    def test_the_check_is_off_unless_requested(self):
+        _, result = self.connect("10.0.0.5")
+
+        self.assertIsNotNone(result)
+
+    def test_an_insecure_peer_is_not_retried(self):
+        # A peer that is not loopback will not become loopback on retry.
+        controller = ClientController(
+            "relay.example.com", 12000, "alice", "password",
+            use_tls=False, require_loopback_peer=True,
+            connect=MagicMock(side_effect=client.InsecurePeerError("nope")),
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            controller.run()
+
+        self.assertEqual(controller._connect.call_count, 1)
+        self.assertIn("nope", out.getvalue())

@@ -91,6 +91,27 @@ def is_loopback_host(host: str, port: int = 0) -> bool:
     return all(is_loopback_address(address) for address in resolved)
 
 
+def address_family(host: str, port: int = 0,
+                   default: int = socket.AF_INET) -> int:
+    """The socket family a listener must use to bind ``host``.
+
+    Both transports previously hardcoded AF_INET, so ``::1`` passed the
+    loopback gate and then failed to bind — the tree classified an address as
+    loopback in one place and refused it in another. Taking the family from the
+    resolution we already perform removes the disagreement. IPv4 is preferred
+    when a host offers both, which preserves the previous behaviour for every
+    dual-stack name.
+    """
+    try:
+        infos = socket.getaddrinfo(host, port or None, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError, ValueError):
+        return default
+    families = [info[0] for info in infos]
+    if socket.AF_INET in families:
+        return socket.AF_INET
+    return families[0] if families else default
+
+
 def bound_address(sock: socket.socket) -> str:
     """The address a socket is actually bound to, after ``bind()``."""
     return sock.getsockname()[0]

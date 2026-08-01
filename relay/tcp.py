@@ -5,7 +5,7 @@ import threading
 import time
 
 from relay.heartbeat import DEFAULT_WRITE_DEADLINE, set_write_deadline
-from relay.netaddr import bound_address, is_loopback_address
+from relay.netaddr import address_family, bound_address, is_loopback_address
 from relay.protocol import (
     CODE_PROTOCOL,
     CODE_UNSUPPORTED_VERSION,
@@ -162,7 +162,9 @@ def serve_tcp(host: str, port: int, router: Router,
               write_deadline: float = DEFAULT_WRITE_DEADLINE,
               require_loopback: bool = False) -> None:
     """Run a blocking thread-per-client listener."""
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener = socket.socket(
+        address_family(host, port), socket.SOCK_STREAM
+    )
     try:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((host, port))

@@ -40,7 +40,11 @@ from relay.protocol import (  # noqa: E402
     make_exit_request,
     make_pong_response,
 )
-from relay.netaddr import describe_binding, is_loopback_host  # noqa: E402
+from relay.netaddr import (  # noqa: E402
+    describe_binding,
+    is_loopback_address,
+    is_loopback_host,
+)
 from relay.registry import ClientRegistry  # noqa: E402
 from relay.router import Router  # noqa: E402
 from relay.store import MessageStore  # noqa: E402
@@ -103,8 +107,19 @@ def connect(
     port: int,
     use_tls: bool,
     cafile: Path,
+    *,
+    require_loopback_peer: bool = False,
 ) -> FramedSocket:
     raw = socket.create_connection((host, port), timeout=5)
+    # Same mirror as the terminal client: re-check the peer actually reached
+    # and abort before the benchmark account's password is written.
+    if require_loopback_peer:
+        peer = raw.getpeername()[0]
+        if not is_loopback_address(peer):
+            raw.close()
+            raise ConnectionError(
+                f"refusing plaintext: {host} resolved to non-loopback peer {peer}"
+            )
     if use_tls:
         context = ssl.create_default_context(cafile=str(cafile))
         raw = context.wrap_socket(raw, server_hostname=host)
@@ -290,8 +305,13 @@ def main() -> None:
     sender = None
     recipient = None
     try:
-        sender = connect(endpoint_host, endpoint_port, use_tls, args.cafile)
-        recipient = connect(endpoint_host, endpoint_port, use_tls, args.cafile)
+        require_loopback_peer = (
+            args.insecure and not args.dangerously_allow_insecure_remote
+        )
+        sender = connect(endpoint_host, endpoint_port, use_tls, args.cafile,
+                         require_loopback_peer=require_loopback_peer)
+        recipient = connect(endpoint_host, endpoint_port, use_tls, args.cafile,
+                            require_loopback_peer=require_loopback_peer)
         sender_id = authenticate(sender, sender_username, sender_password)
         recipient_id = authenticate(
             recipient, recipient_username, recipient_password

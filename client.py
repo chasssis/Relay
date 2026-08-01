@@ -33,7 +33,11 @@ import threading
 import time
 
 from relay.commands import parse_command
-from relay.netaddr import describe_binding, is_loopback_host
+from relay.netaddr import (
+    describe_binding,
+    is_loopback_address,
+    is_loopback_host,
+)
 from relay.protocol import (
     FrameDecoder,
     ProtocolError,
@@ -486,7 +490,18 @@ def _read_input(lines: queue.Queue[str], stop_event: threading.Event) -> None:
             return
 
 
-def _connect(host: str, port: int, use_tls: bool, cafile: str) -> socket.socket:
+class InsecurePeerError(OSError):
+    """A plaintext connection resolved to a peer that is not loopback."""
+
+
+def _connect(
+    host: str,
+    port: int,
+    use_tls: bool,
+    cafile: str,
+    *,
+    require_loopback_peer: bool = False,
+) -> socket.socket:
     """Connect with a finite setup timeout, then restore chat blocking mode."""
     ctx = None
     if use_tls:
@@ -495,6 +510,19 @@ def _connect(host: str, port: int, use_tls: bool, cafile: str) -> socket.socket:
 
     sock = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
     try:
+        # Mirror of the server's post-bind check, and the more dangerous half:
+        # the server's TOCTOU exposes a service, this one would send a password
+        # in clear to a host the user believed was loopback. DNS can move
+        # between the argument check in main() and this connect, so re-check
+        # the peer we actually reached — and do it here, so the abort happens
+        # before any caller can write the AUTH frame.
+        if require_loopback_peer:
+            peer = sock.getpeername()[0]
+            if not is_loopback_address(peer):
+                raise InsecurePeerError(
+                    f"refusing plaintext: {host} resolved to non-loopback peer "
+                    f"{peer}"
+                )
         if ctx is not None:
             sock = ctx.wrap_socket(sock, server_hostname=host)
         sock.settimeout(None)
@@ -517,6 +545,7 @@ class ClientController:
         use_tls: bool = True,
         cafile: str = "certs/dev.crt",
         reconnect: bool = True,
+        require_loopback_peer: bool = False,
         policy: ReconnectPolicy | None = None,
         history: OutgoingHistory | None = None,
         connect=_connect,
@@ -531,6 +560,8 @@ class ClientController:
         self.use_tls = use_tls
         self.cafile = cafile
         self.reconnect = reconnect
+        # Re-checked on every generation: a reconnect is a fresh resolution.
+        self.require_loopback_peer = require_loopback_peer
         self.policy = policy or ReconnectPolicy()
         self.history = history or OutgoingHistory()
         self._connect = connect
@@ -578,7 +609,13 @@ class ClientController:
             return False
         self.generations += 1
         try:
-            sock = self._connect(self.host, self.port, self.use_tls, self.cafile)
+            sock = self._connect(
+                self.host, self.port, self.use_tls, self.cafile,
+                require_loopback_peer=self.require_loopback_peer,
+            )
+        except InsecurePeerError as exc:
+            _print_safe(f"! {_sanitize_terminal_text(exc)}")
+            return False          # retrying cannot make the peer loopback
         except (OSError, ProtocolError) as exc:
             _print_safe(f"! connection error: {_sanitize_terminal_text(exc)}")
             return self.reconnect
@@ -790,6 +827,9 @@ def main() -> None:
             use_tls=not args.insecure,
             cafile=args.cafile,
             reconnect=not args.no_reconnect,
+            require_loopback_peer=(
+                args.insecure and not args.dangerously_allow_insecure_remote
+            ),
         )
         password = ""
         controller.run()

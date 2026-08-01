@@ -215,5 +215,33 @@ class TestInsecureGate(unittest.TestCase):
         # being refused for some unrelated reason.
         self.assertIn("STOPPED-AFTER-VALIDATION", err)
 
+
+class TestToolPeerRecheck(unittest.TestCase):
+    def test_a_non_loopback_peer_is_refused_before_the_password_is_sent(self):
+        from unittest.mock import MagicMock
+        from tools.measure_latency import connect
+
+        sock = MagicMock()
+        sock.getpeername.return_value = ("10.0.0.5", 12000)
+        with patch("socket.create_connection", return_value=sock):
+            with self.assertRaisesRegex(ConnectionError, "non-loopback peer"):
+                connect("relay.example.com", 12000, False, Path("unused"),
+                        require_loopback_peer=True)
+
+        sock.sendall.assert_not_called()
+        sock.close.assert_called_once()
+
+    def test_a_loopback_peer_is_accepted(self):
+        from unittest.mock import MagicMock
+        from tools.measure_latency import connect
+
+        sock = MagicMock()
+        sock.getpeername.return_value = ("127.0.0.1", 12000)
+        with patch("socket.create_connection", return_value=sock):
+            self.assertIsNotNone(
+                connect("localhost", 12000, False, Path("unused"),
+                        require_loopback_peer=True)
+            )
+
 if __name__ == "__main__":
     unittest.main()

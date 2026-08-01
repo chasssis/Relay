@@ -578,6 +578,18 @@ class TestHostHeaderGuard(ServerTestCase):
         request.add_header("Host", host)
         return urllib.request.urlopen(request, timeout=5)
 
+    def test_rebinding_names_get_403_through_the_real_handler(self):
+        # The load-bearing version of the regression test: a real request, so
+        # it also proves the guard is wired at dispatch. A structural check
+        # (functions differ, comment present) would survive any rewrite that
+        # reintroduced resolution under another name; this cannot.
+        for host in ("127.0.0.1.nip.io:12002", "localtest.me:12002"):
+            for path in ("/api/snapshot", "/api/events", "/"):
+                with self.subTest(host=host, path=path):
+                    with self.assertRaises(urllib.error.HTTPError) as raised:
+                        self.request(path, host)
+                    self.assertEqual(raised.exception.code, 403)
+
     def test_names_that_resolve_to_loopback_are_still_refused(self):
         # REGRESSION: unifying this with the resolving bind-address check in
         # Phase 8 re-opened the hole this guard exists to close. Public

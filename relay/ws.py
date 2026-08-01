@@ -7,7 +7,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve
 
 from relay.heartbeat import DEFAULT_WRITE_DEADLINE, set_write_deadline
-from relay.netaddr import bound_address, is_loopback_address
+from relay.netaddr import address_family, bound_address, is_loopback_address
 from relay.protocol import (
     CODE_PROTOCOL,
     CODE_UNSUPPORTED_VERSION,
@@ -119,7 +119,8 @@ def serve_ws(host: str, port: int, router: Router,
             session.close()
 
     with serve(handler, host, port, ssl=ssl_context, origins=origins,
-               max_size=MAX_FRAME) as server:
+               max_size=MAX_FRAME,
+               family=address_family(host, port)) as server:
         if require_loopback and not is_loopback_address(bound_address(server.socket)):
             raise RuntimeError(
                 "refusing to serve plaintext WebSocket on non-loopback address "
