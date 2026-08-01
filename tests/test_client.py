@@ -1279,8 +1279,15 @@ class TestPeerRecheck(unittest.TestCase):
             connect=MagicMock(side_effect=client.InsecurePeerError("nope")),
         )
 
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            controller.run()
+        # _read_input must be patched: controller.run() otherwise starts the
+        # real blocking input daemon, which parks on stdin and makes the
+        # interpreter abort at shutdown ("could not acquire lock for
+        # BufferedReader ... possibly due to daemon threads"). That crash is
+        # nondeterministic and does not fail any assertion, so the suite still
+        # reports OK while the process dies.
+        with patch("client._read_input"):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                controller.run()
 
         self.assertEqual(controller._connect.call_count, 1)
         self.assertIn("nope", out.getvalue())
