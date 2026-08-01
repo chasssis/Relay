@@ -1,0 +1,11 @@
+# Normalize line endings in the repository regardless of local core.autocrlf.
+# Blobs are stored LF; Windows checkouts may still be CRLF in the working tree.
+# Pinning this here means a machine with different git config cannot land a
+# repo-wide line-ending reformat that would destroy blame across the history.
+* text=auto eol=lf
+
+# Binary evidence artifacts must never be line-ending converted.
+*.png binary
+*.jpg binary
+*.crt binary
+*.key binary
