@@ -12,5 +12,8 @@ htmlcov/
 !.env.example
 config/users.json
 logs/
+# tee'd suite output from replicating the CI recipes locally (ci.yml)
+suite.log
+e2e.log
 work/
 /workspace/
