@@ -39,6 +39,10 @@ let onlineSince = null;
 let reconnectTimer = null;
 let countdownTimer = null;
 let protocolFailures = 0;
+// Once a session has succeeded the join overlay is hidden, which changes where
+// a failure has to be reported for the user to actually see it.
+let hasBeenOnline = false;
+let recoveryMode = "reconnect";
 
 const outcomeTransitions = {
   PENDING: new Set(["ACCEPTED", "DELIVERED", "READ", "FAILED", "UNKNOWN"]),
@@ -172,15 +176,32 @@ function finishGeneration(retryable, text) {
     resetJoinButton();
     setStatus("offline", text);
     forgetCredentials();
+    if (hasBeenOnline) {
+      // The join overlay is hidden behind the chat view once a session has
+      // succeeded, so an error rendered there would never be seen. Explain in
+      // the conversation and offer a way back rather than dead-ending the page.
+      sysLine(joinFailure ?? text);
+      offerRecovery("sign-in");
+    }
     return;
   }
   scheduleReconnect();
 }
 
+// The one recovery control, in the existing status region. "reconnect" reuses
+// the credentials already in memory; "sign-in" is for failures that a new
+// connection cannot fix, where the user must supply credentials again.
+function offerRecovery(mode) {
+  recoveryMode = mode;
+  const button = $("reconnect");
+  button.textContent = mode === "sign-in" ? "sign in again" : "reconnect now";
+  button.hidden = false;
+}
+
 function scheduleReconnect() {
   if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
     setStatus("gave-up");
-    $("reconnect").hidden = false;
+    offerRecovery("reconnect");
     resetJoinButton();
     return;
   }
@@ -204,7 +225,16 @@ function cancelReconnectTimers() {
 }
 
 $("reconnect").addEventListener("click", () => {
-  if (credentials === null) { location.reload(); return; }
+  $("reconnect").hidden = true;
+  if (recoveryMode === "sign-in" || credentials === null) {
+    // Return to the join form without discarding the conversation already on
+    // screen; #app is only hidden, so the history survives a new sign-in.
+    $("join").hidden = false;
+    $("app").hidden = true;
+    resetJoinButton();
+    $("username").focus();
+    return;
+  }
   reconnectAttempts = 0;
   protocolFailures = 0;
   openConnection();
@@ -254,6 +284,7 @@ function onMessage(msg) {
   switch (msg.type) {
     case "AUTH_SUCCESS":
       myId = msg.id;
+      hasBeenOnline = true;
       protocolFailures = 0;
       // The attempt budget is NOT refreshed here: authenticating proves the
       // server is up, not that the connection is stable. Only 30 seconds

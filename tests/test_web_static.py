@@ -5,6 +5,8 @@ import subprocess
 import textwrap
 import unittest
 
+import client
+
 
 ROOT = Path(__file__).parent.parent
 
@@ -249,12 +251,30 @@ class TestWebStateAndLayout(unittest.TestCase):
         self.assertIn("credentials = null;", self.js)
 
     def test_reconnect_policy_matches_the_terminal_client(self):
+        # Build every expectation from the terminal client's own constants, so
+        # this fails if EITHER side changes. Pinning literals on the JS side
+        # would make the name a promise the assertion cannot keep.
+        delays = ", ".join(
+            str(int(delay * 1000)) for delay in client.RECONNECT_DELAYS
+        )
+        self.assertIn(f"const RECONNECT_DELAYS = [{delays}];", self.js)
+        self.assertIn(f"const RECONNECT_JITTER = {client.RECONNECT_JITTER};",
+                      self.js)
         self.assertIn(
-            "const RECONNECT_DELAYS = [500, 1000, 2000, 4000, 8000, 10000, 10000, 10000];",
+            f"const STABLE_ONLINE_MS = {int(client.STABLE_ONLINE_SECONDS * 1000)};",
             self.js,
         )
-        self.assertIn("const RECONNECT_JITTER = 0.2;", self.js)
-        self.assertIn("const STABLE_ONLINE_MS = 30000;", self.js)
+        self.assertIn(
+            f"const MAX_PROTOCOL_FAILURES = {client.MAX_PROTOCOL_FAILURES};",
+            self.js,
+        )
+        # Both sides derive the attempt cap from the table rather than
+        # restating it, so the two can never drift apart.
+        self.assertEqual(client.MAX_RECONNECT_ATTEMPTS,
+                         len(client.RECONNECT_DELAYS))
+        self.assertIn(
+            "const MAX_RECONNECT_ATTEMPTS = RECONNECT_DELAYS.length;", self.js
+        )
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
     def test_authenticated_sequence_violations_close_and_quarantine_socket(self):
@@ -583,6 +603,54 @@ class TestWebStateAndLayout(unittest.TestCase):
             "scheduledReconnects": 0,
             "joinErrorShown": True,
             "connectButtonUsable": True,
+        })
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required")
+    def test_fatal_auth_failure_after_a_session_offers_visible_recovery(self):
+        # Reachable in practice: relay/auth.py locks an account out after
+        # repeated failures, so a flapping reconnect can trip AUTH_FAILED long
+        # after the join overlay was hidden behind the chat view.
+        scenario = r"""
+            join();
+            authenticate("alice#1");
+            receive({ type: "CLIENT_LIST", clients: ["alice#1", "bob#2"],
+                      roster_version: 1 });
+            socket.close();
+            runTimers();
+
+            const second = sockets[sockets.length - 1];
+            resetSeq();
+            second.open();
+            receive({ type: "ERROR", code: "AUTH_FAILED",
+                      detail: "authentication failed", request_type: "AUTH",
+                      request_id: "r-1", fatal: true }, second);
+            second.close();
+
+            const systemText = collect(elements.messages, "sys")
+              .map((child) => child.textContent).join("\n");
+            const recoveryLabel = elements.reconnect.textContent;
+            elements.reconnect.dispatch("click");
+
+            console.log(JSON.stringify({
+              statusIsOffline: elements.signal.textContent.includes("offline"),
+              reasonVisibleInChat: systemText.includes("AUTH_FAILED"),
+              recoveryOffered: recoveryLabel === "sign in again",
+              // Clicking recovery returns to the join form ...
+              joinFormShown: elements.join.hidden === false,
+              connectButtonUsable: elements.connect.disabled === false,
+              // ... without discarding the conversation already on screen.
+              historyPreserved: collect(elements.messages, "sys").length > 0,
+              noFurtherReconnect: timers.size === 0,
+            }));
+        """
+        self.assertEqual(run_harness(scenario), {
+            "statusIsOffline": True,
+            "reasonVisibleInChat": True,
+            "recoveryOffered": True,
+            "joinFormShown": True,
+            "connectButtonUsable": True,
+            "historyPreserved": True,
+            "noFurtherReconnect": True,
         })
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
