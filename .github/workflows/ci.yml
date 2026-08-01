@@ -31,13 +31,18 @@ jobs:
           node-version: "20"
       - run: python -m pip install --requirement requirements.txt
       - run: python certs/make_certs.py
-      - run: python selftest.py
-      # A silently skipped security test is worse than a missing one, so make
-      # skipping fail the build rather than pass it quietly.
-      - name: Browser tests must run, not skip
+      # A skipped test is a test that cannot fail, so on CI it is an error
+      # rather than a note. Every skip in the tree is environment-gated (Node,
+      # websockets, generated certs), and each one silently removed coverage
+      # while still contributing to a green build. selftest.py prints the count;
+      # this asserts it is zero rather than trusting anyone to read it.
+      - name: Run the suite with no skips
         run: |
-          python -m unittest tests.test_web_static -v 2>&1 | tee /tmp/web.log
-          if grep -qi "skipped" /tmp/web.log; then
-            echo "::error::Browser tests skipped - Node.js is required on CI."
+          python selftest.py 2>&1 | tee /tmp/suite.log
+          summary="$(grep '^summary:' /tmp/suite.log)"
+          echo "$summary"
+          if ! echo "$summary" | grep -q ' 0 skipped,'; then
+            echo "::error::$summary - a skipped test is a test that cannot fail."
+            grep '^  SKIPPED' /tmp/suite.log || true
             exit 1
           fi

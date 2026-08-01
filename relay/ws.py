@@ -127,15 +127,19 @@ def serve_ws(host: str, port: int, router: Router,
                 f"{bound_address(server.socket)}"
             )
         bound_port = server.socket.getsockname()[1]
-        if ready is not None:
-            ready.port = bound_port
-            ready.set()
         if stop is not None:
             def stop_server() -> None:
                 stop.wait()
                 server.shutdown()
 
             threading.Thread(target=stop_server, daemon=True).start()
+        # Signalled only once every thread this listener owns exists. Setting
+        # it earlier let a caller resume while the stop-watcher was still being
+        # created, so "ready" did not mean ready — which is how a thread-leak
+        # check saw the watcher appear out of nowhere and blamed the wrong test.
+        if ready is not None:
+            ready.port = bound_port
+            ready.set()
         print(f"[ws] listening on {host}:{bound_port}"
               f"{' (WSS)' if ssl_context else ''}")
         server.serve_forever()
