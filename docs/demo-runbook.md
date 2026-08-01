@@ -73,13 +73,16 @@ appears anywhere in this runbook.
    `http://<A-IP>:8080` needs its origin passed explicitly:
 
    ```console
-   python server.py --host <A-IP> --ws-origin http://<A-IP>:8080
+   python server.py --host <A-IP> --ws-origin http://<A-IP>:8080 --observe-port 12002
    python -m http.server 8080 -d web        # second terminal
    ```
 
-   Note what is deliberately absent: `--observe-port` may be added, but the
-   dashboard **always binds 127.0.0.1** regardless of `--host` — there is no
-   flag that can expose it remotely. View it on Host A's own browser at
+   `--observe-port` is included because demonstration step 6 shows the
+   dashboard; it is disabled by default. Passing `--ws-origin` *replaces*
+   the localhost defaults, which is fine here — the only browser in this
+   topology loads the page from `http://<A-IP>:8080`. Note what the
+   dashboard does with `--host`: nothing — it **always binds 127.0.0.1**
+   regardless, and there is no flag that can expose it remotely. View it on Host A's own browser at
    `http://127.0.0.1:12002`, or from Host B via
    `ssh -N -L 12002:127.0.0.1:12002 <user>@<A-IP>` if an SSH server is
    available. The refusal is demonstrable: the listener rejects any
@@ -127,8 +130,9 @@ Each step names the assignment demonstration-checklist item it satisfies.
    mechanism).*
    - Host B terminal: `python client.py --host <A-IP> --username bob`
      — enter a **wrong password first**: the response is the generic
-     `AUTH_FAILED` (no username/password oracle), then authenticate
-     properly.
+     `AUTH_FAILED` (no username/password oracle) and the client exits
+     rather than retrying a credential that cannot succeed; rerun the
+     command and authenticate properly.
    - Host B browser: open `http://<A-IP>:8080`, server field
      `wss://<A-IP>:12001`, join as carol.
    - Host A terminal: `python client.py --host <A-IP> --username alice`.
@@ -153,18 +157,22 @@ Each step names the assignment demonstration-checklist item it satisfies.
    failure handling half 2).* This is the live variant of the captured
    loopback evidence:
    - Abruptly kill Host B's terminal client (close the window / Task
-     Manager). Within one heartbeat interval plus the PONG deadline
-     (15 s + 10 s by default) the server evicts the session and every
-     remaining roster updates. Narrate the mechanism: application-level
-     PING/PONG, because a half-open TCP connection can look healthy for
-     minutes.
+     Manager). The OS still closes the TCP connection, so the server sees
+     the close and evicts the session **immediately** — every remaining
+     roster updates at once. Narrate it as such; do not credit the
+     heartbeat here.
    - Disconnect Host B's network (pull the cable / toggle Wi-Fi) with the
-     browser online. The browser shows `reconnecting in Ns (attempt X/8)`
-     with bounded backoff; reconnect the network and it reauthenticates
-     under a NEW `name#NNNN`. If a DM was in flight it shows `? unknown`
-     with a retry control — retry sends it under a new message id, never
-     silently. State the honest bound: detection is within
-     interval+deadline, not instant.
+     browser online. This is the half-open case the heartbeat exists for:
+     no close ever reaches the server, so within one heartbeat interval
+     plus the PONG deadline (15 s + 10 s by default) the server evicts the
+     browser's session and Host A's roster updates — narrate
+     application-level PING/PONG, because a half-open TCP connection can
+     look healthy for minutes. Meanwhile the browser shows
+     `reconnecting in Ns (attempt X/8)` with bounded backoff; reconnect
+     the network and it reauthenticates under a NEW `name#NNNN`. If a DM
+     was in flight it shows `? unknown` with a retry control — retry sends
+     it under a new message id, never silently. State the honest bound:
+     detection is within interval+deadline, not instant.
 
 6. **Security properties worth thirty seconds each** *(checklist: security
    mechanism).*
@@ -225,8 +233,10 @@ Each step names the assignment demonstration-checklist item it satisfies.
 | Rehearsed on final equipment | `⟨capture: date, host names/OS/addresses, Python versions⟩` |
 | Commit | `⟨capture⟩` |
 | Certificate fingerprint verified identical on both hosts | `⟨capture⟩` |
+| Browser WSS trust method that worked | `⟨capture: certutil import or interstitial fallback⟩` |
 | Cross-host DM round trip observed | `⟨capture: msg id, outcome chain⟩` |
-| Heartbeat eviction observed | `⟨capture: kill time → roster update time⟩` |
+| Immediate eviction on client kill observed | `⟨capture: kill time → roster update time⟩` |
+| Heartbeat eviction on network drop observed | `⟨capture: drop time → roster update time⟩` |
 | Browser reconnect across network drop observed | `⟨capture: attempt count, old id → new id⟩` |
 | Injector refusal on LAN bind observed | `⟨capture: exact error line⟩` |
 

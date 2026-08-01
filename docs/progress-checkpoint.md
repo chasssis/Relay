@@ -35,6 +35,25 @@ Claims in the runbook were verified against the real commands, not recalled:
   machine — it is framed as guidance, and the rehearsal form records what
   actually worked.
 
+**Phase 11 review corrections** (adversarial pass against the code, all
+fixed in the runbook):
+
+- The server start command omitted `--observe-port 12002` while
+  demonstration step 6 shows the dashboard — the flag defaults to
+  disabled, so following the exact commands would have left step 6 with
+  nothing to show. The command now includes it.
+- Killing the terminal client was narrated as heartbeat eviction, but a
+  killed process still closes its TCP connection and `relay/tcp.py` evicts
+  on that close immediately — the examiner would see an instant roster
+  update while hearing a 15 s + 10 s story. The kill now demonstrates
+  immediate transport-close eviction; the network drop (the true half-open
+  case) demonstrates the heartbeat, and the rehearsal form records the two
+  separately.
+- The rehearsal form gained the "which browser trust method worked" row
+  this section already claimed it had.
+- The wrong-password step now says the client exits on `AUTH_FAILED`
+  (fatal, deliberately not retried) and is rerun — it does not re-prompt.
+
 **Sequence-diagram confirmation (directive sub-item): done.**
 `docs/protocol-spec.md` "Normal authenticated message flow" carries one
 complete auth → `AUTH_SUCCESS`/`CLIENT_LIST` → `DM` →
