@@ -85,15 +85,20 @@ appears anywhere in this runbook.
    regardless, and there is no flag that can expose it remotely. View it on Host A's own browser at
    `http://127.0.0.1:12002`, or from Host B via
    `ssh -N -L 12002:127.0.0.1:12002 <user>@<A-IP>` if an SSH server is
-   available. The refusal is demonstrable: the listener rejects any
+   available (prefer Host A's own browser: demonstration step 5 cuts
+   Host B's network, which would kill that tunnel mid-demo). The refusal is demonstrable: the listener rejects any
    non-loopback bind by construction (`relay/observability.py`).
 
 ## Preflight — Host B
 
 1. Clone the repository (same commit) and `python -m pip install -r
    requirements.txt`.
-2. **Copy `certs/dev.crt` from Host A — the certificate only, never
-   `dev.key`.** Verify the copy byte-for-byte with the same fingerprint
+2. **Copy `certs/dev.crt` from Host A into the clone's `certs/`
+   directory — the certificate only, never `dev.key`.** That path
+   matters: it is `client.py`'s `--cafile` default, which is why the
+   demonstration commands below need no `--cafile` flag; it is the only
+   local file the client needs (`config/users.json` is server-side
+   only). Verify the copy byte-for-byte with the same fingerprint
    command as Host A step 2; the two hex strings must be identical. This is
    the trusted-channel fingerprint verification `docs/security.md` requires.
 3. **Terminal client trust needs nothing further** — `client.py` pins the
@@ -144,7 +149,9 @@ Each step names the assignment demonstration-checklist item it satisfies.
    browser→terminal; show the sender's visible outcome labels progress
    `accepted → ✓ delivered → ✓✓ read` for one message id; reply to a
    message and show the quoted context; confirm the third participant did
-   not receive the directed DM. Point at the browser's padlock/`wss://`
+   not receive the directed DM — the observable is *absence*: alice's
+   terminal, which prints every DM addressed to her, prints nothing,
+   because the server routes a DM only to its addressee. Point at the browser's padlock/`wss://`
    URL and the terminal's certificate verification as the confidentiality
    evidence.
 
@@ -161,18 +168,31 @@ Each step names the assignment demonstration-checklist item it satisfies.
      the close and evicts the session **immediately** — every remaining
      roster updates at once. Narrate it as such; do not credit the
      heartbeat here.
-   - Disconnect Host B's network (pull the cable / toggle Wi-Fi) with the
-     browser online. This is the half-open case the heartbeat exists for:
-     no close ever reaches the server, so within one heartbeat interval
-     plus the PONG deadline (15 s + 10 s by default) the server evicts the
-     browser's session and Host A's roster updates — narrate
-     application-level PING/PONG, because a half-open TCP connection can
-     look healthy for minutes. Meanwhile the browser shows
-     `reconnecting in Ns (attempt X/8)` with bounded backoff; reconnect
-     the network and it reauthenticates under a NEW `name#NNNN`. If a DM
-     was in flight it shows `? unknown` with a retry control — retry sends
-     it under a new message id, never silently. State the honest bound:
-     detection is within interval+deadline, not instant.
+   - Disconnect Host B's network **on Host B itself** (toggle its Wi-Fi /
+     pull its cable) with the browser online. Do it on Host B for a
+     reason: downing the local interface makes the OS error the browser's
+     socket promptly, so the backoff banner appears within a second or
+     two. The browser has no stalled-socket timer of its own — it answers
+     PINGs but never expects them — so a break elsewhere on the path
+     (unplugging Host A, say) can leave it saying "online" until its own
+     TCP timeout, which is exactly the half-open blindness the
+     *server-side* heartbeat exists to solve. On the server: no close
+     ever arrives, so within one heartbeat interval plus the PONG
+     deadline (15 s + 10 s by default) it evicts the browser's session
+     and Host A's roster updates — narrate application-level PING/PONG,
+     because a half-open TCP connection can look healthy for minutes.
+     Meanwhile the browser shows `reconnecting in Ns (attempt X/8)` with
+     bounded backoff. **Timing budget:** the eight delays sum to about
+     45 s (±20 % jitter, so roughly 36–55 s) — restore the network within
+     that window to see an automatic reauthentication under a NEW
+     `name#NNNN`. If the demo overruns and the status reads
+     `gave up after 8 attempts`, this is not a failure: a **reconnect
+     now** button appears next to the status and reuses the credentials
+     still in page memory — click it and narrate the bounded budget. If
+     a DM was in flight it shows `? unknown` with a retry control — retry
+     sends it under a new message id, never silently. State the honest
+     bound: server-side detection is within interval+deadline, not
+     instant.
 
 6. **Security properties worth thirty seconds each** *(checklist: security
    mechanism).*
@@ -184,6 +204,9 @@ Each step names the assignment demonstration-checklist item it satisfies.
      # server.py: error: fault injection requires a loopback relay bind, not <A-IP> -> <A-IP>
      ```
 
+     Safe to run while the real server still holds port 12000: the
+     refusal happens at argument validation, before any bind, so the
+     quoted error — not an address-in-use complaint — is what appears.
      The deterministic failure demo in `docs/failure-injection.md` exists
      because this gate confines the injector to loopback.
    - The dashboard on Host A shows live traffic with **no message bodies
@@ -225,6 +248,12 @@ Each step names the assignment demonstration-checklist item it satisfies.
 - The demo accounts live only in `config/users.json` (git-ignored); remove
   them with `python tools/manage_users.py remove <name>` if the file is
   kept.
+- `selftest-demo.log` is untracked in the repository root — move it into
+  the evidence manifest location (it is the artifact demonstration step 7
+  shows), or delete it.
+- `logs/security.jsonl` on Host A now contains audit entries naming the
+  demo accounts (git-ignored, redacted, no secrets); rotate or delete it
+  if the machine is shared.
 
 ## Rehearsal record
 

@@ -54,6 +54,46 @@ fixed in the runbook):
 - The wrong-password step now says the client exits on `AUTH_FAILED`
   (fatal, deliberately not retried) and is rerun — it does not re-prompt.
 
+**Phase 11 review pass 2** (operator walk-through of the runbook in
+sequence, plus browser-side reconnect verification against `web/chat.js`):
+
+- The network-drop demo promised reconnection but never said how long the
+  operator has: the eight backoff delays in `chat.js` sum to ~45 s
+  (±20 % jitter, roughly 36–55 s), after which the status reads
+  `gave up after 8 attempts` — and the runbook never mentioned the
+  "reconnect now" recovery button. An examiner watching the browser hit
+  gave-up with no scripted recovery is a live-demo trap; step 5 now
+  states the timing budget and the button (which reuses the credentials
+  still in page memory).
+- The browser has no stalled-socket timer — `chat.js` answers PINGs but
+  never expects them, reacting only to socket close/error. The drop demo
+  works because downing Host B's *own* interface makes the OS error the
+  socket promptly; an upstream break would leave the page saying
+  "online" until TCP timeout. Step 5 now instructs cutting the network
+  on Host B itself and states the asymmetry honestly — it is the same
+  half-open blindness the server-side heartbeat exists to solve.
+- The dashboard-via-SSH-tunnel-from-Host-B suggestion conflicted with
+  step 5, which cuts Host B's network and would kill the tunnel
+  mid-demo; the runbook now says to prefer Host A's own browser.
+- Smaller fixes: Preflight B now says the certificate copy goes into the
+  clone's `certs/` directory because that is `client.py`'s `--cafile`
+  default and the only client-side file needed; step 3 names the
+  observable for "the third participant did not receive the DM"
+  (absence of output in alice's terminal); step 6 notes the injector
+  refusal is safe to run while the real server holds port 12000
+  (`parser.error` fires at validation, before any bind — verified in
+  `server.py`); post-demo hygiene now covers the untracked
+  `selftest-demo.log` and the demo-account entries in
+  `logs/security.jsonl`.
+
+Verified clean by the same walk: the zero-skip selftest at Preflight A
+step 5 depends on the certificates generated at step 2 (the TLS
+integration tests skip without them), and the runbook already orders
+them correctly; the firewall list already includes port 8080 for the
+0.0.0.0-bound `http.server`; the Host A third participant targets
+`<A-IP>:12000`, which is exactly the server's bind, so no
+loopback-vs-LAN-interface subtlety arises.
+
 **Sequence-diagram confirmation (directive sub-item): done.**
 `docs/protocol-spec.md` "Normal authenticated message flow" carries one
 complete auth → `AUTH_SUCCESS`/`CLIENT_LIST` → `DM` →
