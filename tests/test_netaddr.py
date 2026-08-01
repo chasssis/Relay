@@ -91,5 +91,69 @@ class TestHostResolution(unittest.TestCase):
         self.assertIn("::1", described)
 
 
+
+class TestPostBindEnforcement(unittest.TestCase):
+    """The TOCTOU defence: what was bound, not what was typed."""
+
+    def serve(self, target, host, **kwargs):
+        import threading
+        from relay.registry import ClientRegistry
+        from relay.router import Router
+        from relay.store import MessageStore
+        from tests.helpers import AllowAllAuthenticator
+
+        router = Router(ClientRegistry(), MessageStore(), AllowAllAuthenticator())
+        failure = []
+        ready, stop = threading.Event(), threading.Event()
+
+        def run():
+            try:
+                target(host, 0, router, ready=ready, stop=stop, **kwargs)
+            except BaseException as exc:      # noqa: BLE001 - recorded, asserted
+                failure.append(exc)
+            finally:
+                ready.set()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        ready.wait(5)
+        stop.set()
+        thread.join(5)
+        return failure
+
+    def test_tcp_refuses_a_wildcard_bind_when_loopback_is_required(self):
+        from relay.tcp import serve_tcp
+
+        failure = self.serve(serve_tcp, "0.0.0.0", require_loopback=True)
+
+        self.assertTrue(failure, "serve_tcp bound a wildcard address anyway")
+        self.assertIsInstance(failure[0], RuntimeError)
+        self.assertIn("non-loopback", str(failure[0]))
+
+    def test_tcp_allows_a_loopback_bind_when_loopback_is_required(self):
+        from relay.tcp import serve_tcp
+
+        self.assertEqual(
+            self.serve(serve_tcp, "127.0.0.1", require_loopback=True), []
+        )
+
+    def test_tcp_allows_a_wildcard_bind_when_loopback_is_not_required(self):
+        from relay.tcp import serve_tcp
+
+        self.assertEqual(self.serve(serve_tcp, "0.0.0.0"), [])
+
+    @unittest.skipUnless(
+        __import__("importlib").util.find_spec("websockets"),
+        "pip install websockets",
+    )
+    def test_ws_refuses_a_wildcard_bind_when_loopback_is_required(self):
+        from relay.ws import serve_ws
+
+        failure = self.serve(serve_ws, "0.0.0.0", require_loopback=True)
+
+        self.assertTrue(failure, "serve_ws bound a wildcard address anyway")
+        self.assertIsInstance(failure[0], RuntimeError)
+        self.assertIn("non-loopback", str(failure[0]))
+
 if __name__ == "__main__":
     unittest.main()

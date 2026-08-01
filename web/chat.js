@@ -72,18 +72,21 @@ $("server").value = `wss://${location.hostname || "127.0.0.1"}:12001`;
 // and the benchmark tool have one because an operator runs them deliberately
 // on a machine they control, whereas a web page can be opened by anyone and a
 // UI toggle to disable transport encryption is an attractive-nuisance control.
+// Decided from the RESOLVED url, exactly as the WebSocket constructor resolves
+// it. Testing the scheme text instead is a bypass: `new WebSocket()` runs the
+// URL parser, which resolves relative references against the page and maps
+// http->ws, so "http://host", "//host", "ws:host" and "ws:/host" all become
+// plaintext ws:// connections while never matching a /^ws:\/\//  test. The page
+// is served over http://localhost:8080, so a protocol-relative URL resolves to
+// ws:, not wss:.
 function insecureUrlIsAllowed(url) {
-  const text = String(url || "").trim();
-  // Decide whether the gate engages from the scheme text alone, so a parser
-  // failure can never be the reason plaintext is permitted.
-  if (!/^ws:\/\//i.test(text)) return true;
-  let hostname;
-  try { hostname = new URL(text).hostname; }
-  catch { return false; }              // unparseable ws:// fails CLOSED
-  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (host === "localhost" || host === "::1" || host === "0:0:0:0:0:0:0:1") {
-    return true;
-  }
+  let parsed;
+  try { parsed = new URL(String(url || "").trim(), location.href); }
+  catch { return false; }              // unparseable fails CLOSED
+  if (parsed.protocol === "wss:") return true;
+  if (parsed.protocol !== "ws:") return false;   // not a websocket url at all
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host === "::1") return true;
   // 127.0.0.0/8 — the whole loopback block, not just 127.0.0.1.
   const octets = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   return Boolean(octets)
@@ -102,14 +105,6 @@ $("join-form").addEventListener("submit", (event) => {
   $("connect").disabled = true;
   $("connect").textContent = "connecting ...";
   $("join-error").hidden = true;
-  if (!insecureUrlIsAllowed($("server").value.trim())) {
-    resetJoinButton();
-    showJoinError(
-      "refusing to send your password over an unencrypted ws:// connection to "
-      + "a remote host — use wss://. There is deliberately no override here."
-    );
-    return;
-  }
   credentials = { username, password };
   // Clear the field the moment the value is captured.
   $("password").value = "";
@@ -126,8 +121,23 @@ function openConnection() {
   let settled = false;              // dedupe close/error into one outcome
   let socket;
   setStatus(myId === null ? "connecting" : "reconnecting");
+  const target = $("server").value.trim();
+  // Checked here rather than at join time: openConnection() re-reads the
+  // server field on every reconnect, and the field stays editable while the
+  // join panel is visible, so a join-time-only check is bypassable by editing
+  // it during backoff.
+  if (!insecureUrlIsAllowed(target)) {
+    resetJoinButton();
+    forgetCredentials();
+    setStatus("offline");
+    showJoinError(
+      "refusing to send your password over an unencrypted ws:// connection to "
+      + "a remote host - use wss://. There is deliberately no override here."
+    );
+    return;
+  }
   try {
-    socket = new WebSocket($("server").value.trim());
+    socket = new WebSocket(target);
     ws = socket;
   } catch (e) {
     resetJoinButton();

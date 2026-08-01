@@ -1158,3 +1158,68 @@ class TestConnect(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestInsecureGate(unittest.TestCase):
+    """Requirement 4: the terminal client refuses remote plaintext."""
+
+    def run_main(self, *argv):
+        stderr = io.StringIO()
+        with (
+            patch("sys.argv", ["client.py", *argv]),
+            patch("client.ClientController") as controller,
+            patch("getpass.getpass", return_value="password"),
+            contextlib.redirect_stderr(stderr),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+        ):
+            try:
+                client.main()
+                code = 0
+            except SystemExit as exit_error:
+                code = exit_error.code
+        return code, stderr.getvalue(), stdout.getvalue(), controller
+
+    def test_remote_plaintext_is_refused(self):
+        for host in ("10.0.0.5", "192.168.1.10", "relay.example.com"):
+            with self.subTest(host=host):
+                code, err, _, controller = self.run_main(
+                    "--insecure", "--host", host, "--username", "alice"
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("refusing to send your password", err)
+                controller.assert_not_called()
+
+    def test_loopback_plaintext_is_allowed(self):
+        for host in ("127.0.0.1", "localhost"):
+            with self.subTest(host=host):
+                _, _, _, controller = self.run_main(
+                    "--insecure", "--host", host, "--username", "alice"
+                )
+                controller.assert_called_once()
+
+    def test_tls_to_a_remote_host_is_allowed(self):
+        _, _, _, controller = self.run_main(
+            "--host", "relay.example.com", "--username", "alice"
+        )
+
+        controller.assert_called_once()
+
+    def test_the_override_permits_remote_plaintext_and_warns(self):
+        _, _, out, controller = self.run_main(
+            "--insecure", "--host", "10.0.0.5", "--username", "alice",
+            "--dangerously-allow-insecure-remote",
+        )
+
+        controller.assert_called_once()
+        self.assertIn("INSECURE", out)
+        self.assertIn("plaintext", out)
+
+    def test_the_override_requires_insecure(self):
+        code, err, _, controller = self.run_main(
+            "--host", "10.0.0.5", "--username", "alice",
+            "--dangerously-allow-insecure-remote",
+        )
+
+        self.assertEqual(code, 2)
+        self.assertIn("requires --insecure", err)
+        controller.assert_not_called()

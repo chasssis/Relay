@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 from unittest.mock import patch
 
+import relay.observability
 from relay.protocol import make_ack_read_request
 from relay.registry import ClientRegistry, ClientSession
 from relay.router import Router
@@ -474,7 +475,9 @@ class TestRouterIntegration(unittest.TestCase):
 
 class TestLoopbackOnly(unittest.TestCase):
     def test_wildcard_addresses_are_not_loopback(self):
-        for host in ("0.0.0.0", "::", "", "10.0.0.5", "example.com"):
+        # Literals only: a unit test must not depend on live DNS, or offline it
+        # passes for the wrong reason.
+        for host in ("0.0.0.0", "::", "", "10.0.0.5", "192.0.2.1"):
             with self.subTest(host=host):
                 self.assertFalse(is_loopback(host))
 
@@ -574,6 +577,30 @@ class TestHostHeaderGuard(ServerTestCase):
         request = urllib.request.Request(self.base + path)
         request.add_header("Host", host)
         return urllib.request.urlopen(request, timeout=5)
+
+    def test_names_that_resolve_to_loopback_are_still_refused(self):
+        # REGRESSION: unifying this with the resolving bind-address check in
+        # Phase 8 re-opened the hole this guard exists to close. Public
+        # rebinding services resolve to 127.0.0.1 *by design*, so a resolving
+        # check waves through exactly the attack. Only literals pass here.
+        for host in ("localtest.me:12002", "127.0.0.1.nip.io:12002",
+                     "127.0.0.1.xip.io", "spoofed.localhost.attacker.test"):
+            with self.subTest(host=host):
+                self.assertFalse(
+                    relay.observability.host_header_is_loopback(host),
+                    f"{host} must not pass the Host guard",
+                )
+
+    def test_the_guard_does_not_resolve_attacker_controlled_names(self):
+        # Resolving here would also give an unauthenticated attacker an inline
+        # outbound-DNS trigger inside the request handler.
+        with patch("socket.getaddrinfo", side_effect=AssertionError("resolved")):
+            self.assertFalse(
+                relay.observability.host_header_is_loopback("evil.example")
+            )
+            self.assertTrue(
+                relay.observability.host_header_is_loopback("127.0.0.1:1")
+            )
 
     def test_rebinding_hostnames_are_refused(self):
         for host in ("evil.example", f"evil.example:{self.server.port}",

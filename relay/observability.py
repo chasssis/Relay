@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from relay.netaddr import is_loopback_host
+from relay.netaddr import is_loopback_address, is_loopback_host
 from relay.protocol import format_server_time
 
 MAX_EVENTS = 200
@@ -89,11 +89,13 @@ def _bounded(value: object, limit: int) -> str | None:
 
 
 def is_loopback(host: str) -> bool:
-    """Loopback check for a bind address or a Host header.
+    """Loopback check for a *bind* address, where resolution is correct.
 
     Delegates to ``relay.netaddr`` so this module does not carry a second,
-    drifting definition of "loopback"; see that module for why wildcards,
-    multi-address resolution, and IPv4-mapped IPv6 all need explicit handling.
+    drifting definition of "loopback" for bind addresses.
+
+    This is deliberately NOT used for the Host header — see
+    ``host_header_is_loopback``. They look like the same question and are not.
     """
     return is_loopback_host(host)
 
@@ -112,8 +114,17 @@ def host_header_is_loopback(header: str | None) -> bool:
     is an SSH local-forward such as ``-L 9999:127.0.0.1:12002``, after which the
     browser sends ``Host: 127.0.0.1:9999``. Pinning the bound port would refuse
     exactly the legitimate user this guard exists to protect.
+
+    **This check must NOT resolve the name**, which is why it does not use
+    ``is_loopback_host``. Resolving is right for a bind address, chosen by the
+    operator; it is exactly wrong here, where the value is chosen by the
+    attacker. Names such as ``localtest.me`` and ``127.0.0.1.nip.io`` resolve to
+    127.0.0.1 by design, so a resolving check would wave through precisely the
+    rebinding attack this guard exists to stop — and would additionally turn
+    every request into an attacker-triggered DNS lookup performed inline.
+    Only literal loopback addresses, plus the name ``localhost``, are accepted.
     """
-    host = (header or "").strip()
+    host = (header or "").strip().lower()
     if not host:
         return False
     if host.startswith("["):
@@ -126,7 +137,9 @@ def host_header_is_loopback(header: str | None) -> bool:
         # Exactly one colon means host:port; a bare IPv6 literal has several
         # and is not legal in a Host header unbracketed.
         host = host.split(":", 1)[0]
-    return is_loopback(host)
+    # Tolerate the fully-qualified trailing dot, reject everything else.
+    host = host.rstrip(".")
+    return host == "localhost" or is_loopback_address(host)
 
 
 class ObservabilityHub:

@@ -99,7 +99,8 @@ class FakeWebSocket {
   static OPEN = 1;
   static CLOSING = 2;
   static CLOSED = 3;
-  constructor() {
+  constructor(url) {
+    this.url = url;
     this.readyState = FakeWebSocket.CONNECTING;
     this.listeners = {};
     this.sent = [];
@@ -619,6 +620,15 @@ class TestWebStateAndLayout(unittest.TestCase):
               "ws://192.168.1.10:12001",
               "ws://[2001:db8::1]:12001",
               "ws://128.0.0.1:12001",
+              // The WebSocket constructor runs the URL parser, which resolves
+              // relative references and maps http->ws. Each of these becomes a
+              // plaintext remote connection while never literally starting
+              // "ws://", so a scheme-text check would wave them through.
+              "http://198.51.100.7:12001",
+              "//198.51.100.7:12001",
+              "ws:198.51.100.7:12001",
+              "ws:/198.51.100.7:12001",
+              "HTTP://198.51.100.7:12001",
             ]) {
               elements.server.value = url;
               const before = sockets.length;
@@ -660,6 +670,32 @@ class TestWebStateAndLayout(unittest.TestCase):
         for url, connected in run_harness(scenario).items():
             with self.subTest(url=url):
                 self.assertTrue(connected, f"{url} should have been allowed")
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required")
+    def test_the_gate_is_re_checked_on_every_reconnect(self):
+        # The server field stays editable while the join panel is visible, and
+        # openConnection() re-reads it, so a join-time-only check is bypassable
+        # by editing the field during backoff.
+        scenario = r"""
+            elements.server.value = "ws://127.0.0.1:12001";
+            join();
+            sockets[0].emit("error");        // retryable: schedules a reconnect
+            const scheduledBefore = timers.size;
+            elements.server.value = "ws://10.0.0.5:12001";
+            runTimers();
+            console.log(JSON.stringify({
+              reconnectWasScheduled: scheduledBefore > 0,
+              noRemoteSocket: sockets.every(
+                (s) => !String(s.url || "").includes("10.0.0.5")
+              ),
+              socketCount: sockets.length,
+            }));
+        """
+        result = run_harness(scenario)
+        self.assertTrue(result["reconnectWasScheduled"])
+        self.assertTrue(result["noRemoteSocket"])
+        # Only the original loopback socket was ever created.
+        self.assertEqual(result["socketCount"], 1)
 
     def test_the_browser_offers_no_dangerous_insecure_override(self):
         # The terminal client and benchmark tool have an explicit override

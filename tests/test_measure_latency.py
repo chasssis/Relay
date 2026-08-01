@@ -158,5 +158,62 @@ class TestBenchmarkHelpers(unittest.TestCase):
             )
 
 
+
+class TestInsecureGate(unittest.TestCase):
+    """Requirement 4: the benchmark tool refuses remote plaintext."""
+
+    def run_main(self, *argv):
+        import contextlib
+        import io
+        import sys
+        from tools import measure_latency
+
+        stderr = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["measure_latency.py", *argv]),
+            # Stops main() immediately after argument validation, so a test
+            # never reaches the interactive password prompt or a real socket.
+            patch.object(
+                measure_latency, "password_from_env_or_prompt",
+                side_effect=ValueError("STOPPED-AFTER-VALIDATION"),
+            ),
+            contextlib.redirect_stderr(stderr),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            try:
+                measure_latency.main()
+                return 0, stderr.getvalue()
+            except SystemExit as exit_error:
+                return exit_error.code, stderr.getvalue()
+
+    def remote(self, host, *extra):
+        return self.run_main(
+            "--host", host, "--sender", "alice", "--recipient", "bob",
+            "--server-commit", "0" * 40, *extra,
+        )
+
+    def test_remote_plaintext_is_refused(self):
+        for host in ("10.0.0.5", "relay.example.com"):
+            with self.subTest(host=host):
+                code, err = self.remote(host, "--insecure")
+                self.assertEqual(code, 2)
+                self.assertIn("refusing to measure plaintext", err)
+
+    def test_the_override_requires_insecure(self):
+        code, err = self.remote(
+            "10.0.0.5", "--dangerously-allow-insecure-remote"
+        )
+
+        self.assertEqual(code, 2)
+        self.assertIn("requires --insecure", err)
+
+    def test_loopback_plaintext_passes_the_gate(self):
+        code, err = self.remote("127.0.0.1", "--insecure")
+
+        self.assertNotIn("refusing to measure plaintext", err)
+        # Reaching the sentinel proves execution got past the gate rather than
+        # being refused for some unrelated reason.
+        self.assertIn("STOPPED-AFTER-VALIDATION", err)
+
 if __name__ == "__main__":
     unittest.main()

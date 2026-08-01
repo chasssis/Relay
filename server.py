@@ -184,19 +184,23 @@ def main() -> None:
             "no meaning for a TLS listener"
         )
     if args.insecure and not insecure_remote_ok:
-        for label, host in (("relay", args.host),):
-            if not is_loopback_host(host, args.port):
-                parser.error(
-                    f"refusing plaintext on a non-loopback {label} bind "
-                    f"({describe_binding(host, args.port)}). Bind 127.0.0.1, "
-                    "or pass --dangerously-allow-insecure-remote if you truly "
-                    "intend every message and password to cross the network in "
-                    "the clear."
-                )
+        if not is_loopback_host(args.host, args.port):
+            parser.error(
+                "refusing plaintext on a non-loopback relay bind "
+                f"({describe_binding(args.host, args.port)}). Bind 127.0.0.1, "
+                "or pass --dangerously-allow-insecure-remote if you truly "
+                "intend every message and password to cross the network in "
+                "the clear."
+            )
     if args.insecure and insecure_remote_ok:
         print(_INSECURE_REMOTE_WARNING.format(
             binding=describe_binding(args.host, args.port)
         ))
+    elif args.insecure:
+        # Requirement 6 is not conditional on --observe-port: a plaintext run
+        # always says so on stdout, with no secrets in the message.
+        print(f"! insecure mode: TLS disabled, loopback only "
+              f"({describe_binding(args.host, args.port)})")
 
     try:
         store = PasswordStore.from_file(args.users)
