@@ -41,6 +41,7 @@ in memory. Therefore, the server host and its private key are trusted.
 | Abrupt network failure | EOF/error cleanup, idempotent disconnect, roster update, application heartbeat (`PING`/`PONG`) | A half-open path is detected within one heartbeat interval plus the PONG deadline (15s + 10s by default, configurable with `--heartbeat-interval` and `--heartbeat-timeout`), not instantly. |
 | TLS private-key theft | Key is ignored by Git and remains on server | The development key is unencrypted on disk. Host compromise exposes it. |
 | Audit disclosure/tampering | Audit records omit passwords and message bodies | Logs contain usernames, peer addresses, and timestamps and need filesystem protection. |
+| Observability disclosure | Dashboard is disabled by default, loopback-only with no remote-bind option, GET-only, and publishes an allowlisted set of fields that structurally excludes passwords and bodies | Anyone with loopback access or an SSH forward sees identities, connection ids, and counters. The listener does not validate the `Host` header, so a DNS-rebinding page could read the same metadata. |
 | Server compromise | Small dependency set, strict input handling, no persistent messages | Server compromise defeats transport confidentiality because the server is trusted. |
 
 ## Terminal control-sequence injection
@@ -68,7 +69,7 @@ diagnostics. It renders controls visibly rather than executing them:
 | Bidi overrides and isolates (LRE/RLE/PDF/LRO/RLO, LRI/RLI/FSI/PDI, LRM/RLM, ALM) | `\uXXXX` |
 
 Ordinary Unicode is left intact, so accented text, CJK, and emoji still display
-normally. Sanitization happens before `_print_receipt()`, which keeps its
+normally. Sanitization happens before `_print_safe()`, which keeps its
 existing narrow-console encoding fallback.
 
 Because escaping expands text, a sanitized line is longer than the raw input;
@@ -107,6 +108,53 @@ characters.**
 Escaping is also not injective: a body containing the literal text `\x1b`
 renders identically to a real ESC. This is cosmetic — neither can break a line
 or forge output — so no attempt is made to distinguish them.
+
+
+## Read-only observability dashboard
+
+Disabled by default. `--observe-port PORT` starts a second listener that serves
+a live dashboard: totals, an active-session table, outcome/code counters, and a
+bounded feed of recent events.
+
+**Trust boundary.** The dashboard has no authentication, so it is only ever
+bound to `127.0.0.1`. There is deliberately no remote-bind option and no flag
+that could add one. To view it from another machine, forward the port over SSH
+and browse to the local end:
+
+```console
+ssh -N -L 12002:127.0.0.1:12002 operator@relay-host
+# then open http://127.0.0.1:12002
+```
+
+Anyone who can reach the loopback port, or who can open that forward, is
+trusted to see operational metadata. That is the whole access-control model.
+
+**Read-only by construction.** Only `do_GET` is implemented, so every other
+verb is refused by the HTTP layer itself. There is no endpoint that changes
+server state and none that can arm a fault; the dashboard may display that a
+one-shot fault fired, but it cannot fire one. No CORS header is ever sent.
+Responses carry `Cache-Control: no-store`, a restrictive CSP with no inline
+script or style, `X-Content-Type-Options: nosniff`, `Referrer-Policy:
+no-referrer`, and `X-Frame-Options: DENY`.
+
+**What it can and cannot reveal.** Event fields are a hard allowlist, with a
+second latch rejecting known-secret names even if that allowlist is widened by
+mistake. Passwords, message and reply bodies, raw AUTH messages, and raw
+payloads are structurally excluded rather than filtered case by case, and error
+detail is truncated. What it does show is operational metadata: internal
+connection ids, public `username#NNNN` identities, transports, ages, heartbeat
+RTT, connection state, last outbound sequence, and counts by outcome and code.
+A failed authentication publishes no username at all.
+
+**Bounds.** At most 200 recent events are retained and at most five concurrent
+SSE viewers are accepted; a sixth gets 503. The publish path performs no I/O and
+never waits, so a slow or stalled dashboard viewer cannot delay authentication
+or message routing — only its own stream falls behind. `Last-Event-ID` resumes
+a dropped stream without a gap.
+
+**Residual risk.** The listener does not validate the `Host` header, so a
+DNS-rebinding page in a browser on the same host could read the snapshot. That
+exposes identities, connection ids, and counters — never bodies or passwords.
 
 
 ## Bounded write deadline

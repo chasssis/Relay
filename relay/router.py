@@ -86,6 +86,7 @@ class Router:
     def handle(self, session: ClientSession, msg: dict) -> None:
         """Dispatch one validated message from a client."""
         session.note_inbound()
+        self._observe_activity(session)
         if msg["type"] == "AUTH":
             self._handle_auth(session, msg)
             return
@@ -132,7 +133,7 @@ class Router:
             self._close(session)
         if send_action is not None:
             self._send(*send_action)
-            self._observe_send_action(session, msg, send_action, delivery)
+            self._observe_send_action(session, send_action)
         if delivery is not None:
             recipient, routed, sender, msg_id, recipient_id = delivery
             if self._send(recipient, routed):
@@ -183,9 +184,36 @@ class Router:
         if self._observability is not None:
             self._observability.publish(category, name, **fields)
 
-    def _observe_session(self, method: str, *args, **fields) -> None:
+    def _observe_session(self, method: str, *args, **fields):
         if self._observability is not None:
-            getattr(self._observability, method)(*args, **fields)
+            return getattr(self._observability, method)(*args, **fields)
+        return None
+
+    def _observe_activity(self, session: ClientSession) -> None:
+        """Refresh idle time and the last outbound sequence for the dashboard.
+
+        Reads the plain ``last_written_sequence`` attribute rather than the
+        lock-guarded property, so rendering a column can never wait behind a
+        stalled write.
+        """
+        self._observe_session(
+            "session_updated", session.connection_id,
+            last_sequence=session.last_written_sequence,
+        )
+
+    def note_protocol_error(
+        self, session: ClientSession, code: str, detail: str
+    ) -> None:
+        """Report a protocol failure a transport handled without the router."""
+        self._observe(
+            "protocol", "error",
+            connection_id=session.connection_id,
+            transport=session.transport,
+            identity=session.id,
+            code=code,
+            detail=detail,
+            severity="warning",
+        )
 
     def note_connection_opened(self, session: ClientSession) -> None:
         """Called by a transport once a connection exists, before any auth."""
@@ -198,13 +226,11 @@ class Router:
             transport=session.transport,
         )
 
-    def _observe_send_action(
-        self, session: ClientSession, msg: dict, send_action, delivery
-    ) -> None:
+    def _observe_send_action(self, session: ClientSession, send_action) -> None:
         """Report the outcome or error a dispatched message produced."""
         if self._observability is None:
             return
-        target, response = send_action
+        _, response = send_action
         common = {
             "connection_id": session.connection_id,
             "transport": session.transport,
@@ -444,13 +470,17 @@ class Router:
                 should_close = True
         if should_close:
             self._close(session)
+        # session_closed() reports whether it actually removed a summary, which
+        # makes this exactly-once even though disconnect() is idempotent — and
+        # covers connections that end before authenticating, so accepted and
+        # disconnected counts stay symmetric.
+        if self._observe_session("session_closed", session.connection_id):
             self._observe(
                 "connection", "disconnected",
                 connection_id=session.connection_id,
                 transport=session.transport,
                 identity=client_id,
             )
-        self._observe_session("session_closed", session.connection_id)
         if broadcast:
             self._broadcast_client_list()
 

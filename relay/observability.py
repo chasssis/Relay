@@ -196,10 +196,12 @@ class ObservabilityHub:
             summary["last_activity"] = self._clock()
             self._condition.notify_all()
 
-    def session_closed(self, connection_id: str) -> None:
+    def session_closed(self, connection_id: str) -> bool:
+        """Remove a summary; report whether this call was the one that did."""
         with self._condition:
-            self._sessions.pop(connection_id, None)
+            removed = self._sessions.pop(connection_id, None) is not None
             self._condition.notify_all()
+            return removed
 
     # -- read path ---------------------------------------------------------
 

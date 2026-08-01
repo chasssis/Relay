@@ -95,6 +95,10 @@ def _client_loop(
             if isinstance(exc, UnsupportedVersionError)
             else CODE_PROTOCOL
         )
+        # Handled entirely in the transport, so the router never sees it —
+        # report it explicitly or the most common protocol failure would be
+        # invisible on the dashboard.
+        router.note_protocol_error(session, code, str(exc))
         try:
             session.send_server(make_correlated_error(
                 failed_message,

@@ -51,6 +51,10 @@ class ClientSession:
 
         self._next_outbound_sequence = 1
         self._wire_lock = threading.Lock()
+        # Plain int, published for observability only. Read without the wire
+        # lock on purpose: a reader must never wait behind a stalled write just
+        # to render a dashboard column.
+        self.last_written_sequence = 0
 
     @property
     def next_outbound_sequence(self) -> int:
@@ -79,6 +83,7 @@ class ClientSession:
             stamped = stamp_server_message(message, sequence)
             self._send_wire(stamped)
             self._next_outbound_sequence = sequence + 1
+            self.last_written_sequence = sequence
             return stamped
 
     def send(self, message: dict) -> dict:

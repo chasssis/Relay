@@ -158,3 +158,22 @@ Relay began as an extension of
 tutorial project. Its protocol, authentication, security controls, routing
 model, WebSocket transport, browser interface, tooling, and test suite were
 substantially redesigned and expanded.
+
+### Live observability (optional, loopback only)
+
+```console
+python server.py --observe-port 12002
+# then open http://127.0.0.1:12002
+```
+
+Read-only: totals, active sessions, outcome/code counters, and a bounded feed
+of recent events. It is disabled unless you pass the flag, always binds
+`127.0.0.1`, and has no endpoint that can change server state. Message bodies
+and passwords are never published to it. To view it from another host, forward
+the port rather than exposing it:
+
+```console
+ssh -N -L 12002:127.0.0.1:12002 operator@relay-host
+```
+
+See `docs/security.md` for the trust boundary and what the dashboard can reveal.

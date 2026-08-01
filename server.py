@@ -4,7 +4,7 @@ Usage:
     python server.py [--host 0.0.0.0] [--port 12000]
                      [--ws-port 12001] [--auth-timeout 10]
                      [--heartbeat-interval 15] [--heartbeat-timeout 10]
-                     [--no-ws] [--insecure]
+                     [--observe-port 12002] [--no-ws] [--insecure]
 
 Provides a framed JSON protocol, authenticated identities, directed messages,
 receipts, and replies shared by TCP and WebSocket listeners.

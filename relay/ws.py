@@ -71,6 +71,9 @@ def serve_ws(host: str, port: int, router: Router,
             except (json.JSONDecodeError, RecursionError, ProtocolError) as exc:
                 incompatible = isinstance(exc, UnsupportedVersionError)
                 code = CODE_UNSUPPORTED_VERSION if incompatible else CODE_PROTOCOL
+                # Handled in the transport, so report it explicitly; the router
+                # never sees this path.
+                router.note_protocol_error(session, code, str(exc))
                 try:
                     session.send_server(make_correlated_error(
                         message,

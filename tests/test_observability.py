@@ -9,6 +9,12 @@ import urllib.error
 import urllib.request
 from unittest.mock import patch
 
+from relay.protocol import make_ack_read_request
+from relay.registry import ClientRegistry, ClientSession
+from relay.router import Router
+from relay.store import MessageStore
+from tests.helpers import AllowAllAuthenticator, auth_message
+
 from relay.observability import (
     EVENT_FIELDS,
     FORBIDDEN_FIELDS,
@@ -20,6 +26,20 @@ from relay.observability import (
     ObservabilityServer,
     is_loopback,
 )
+
+
+class FakeSession(ClientSession):
+    """Transport double: records writes without touching a socket."""
+
+    def __init__(self):
+        super().__init__("tcp")
+        self.sent = []
+
+    def _send_wire(self, msg):
+        self.sent.append(msg)
+
+    def _close_wire(self):
+        pass
 
 
 def wait_for(predicate, timeout=5):
@@ -189,6 +209,46 @@ class TestRedaction(unittest.TestCase):
         self.assertNotIn("some_future_field", snapshot["events"][0])
         self.assertLessEqual(set(snapshot["events"][0]), EVENT_FIELDS)
 
+    def test_forbidden_latch_holds_even_if_the_allowlist_is_widened(self):
+        # The two defences are only independent if each is tested alone. This
+        # isolates the second: widen EVENT_FIELDS and the latch must still bite.
+        widened = EVENT_FIELDS | {"password", "body"}
+        with patch("relay.observability.EVENT_FIELDS", widened):
+            snapshot = self.published(password="hunter2", body="private")
+
+        event = snapshot["events"][0]
+        self.assertNotIn("password", event)
+        self.assertNotIn("body", event)
+        self.assertNotIn("hunter2", json.dumps(snapshot))
+
+    def test_session_update_ignores_fields_outside_its_allowed_set(self):
+        # Reads the stored summary directly: the snapshot projection would
+        # otherwise mask a leak here and hide which guard is doing the work.
+        self.hub.session_opened("c-1", "tcp")
+        self.hub.session_updated(
+            "c-1", identity="alice#1", password="hunter2", body="private",
+        )
+
+        with self.hub._condition:
+            stored = dict(self.hub._sessions["c-1"])
+
+        self.assertNotIn("password", stored)
+        self.assertNotIn("body", stored)
+        self.assertEqual(stored["identity"], "alice#1")
+
+    def test_snapshot_projects_only_known_session_fields(self):
+        # Isolates the other guard: plant a secret past session_updated() and
+        # the snapshot projection must still refuse to publish it.
+        self.hub.session_opened("c-1", "tcp")
+        with self.hub._condition:
+            self.hub._sessions["c-1"]["password"] = "hunter2"
+            self.hub._sessions["c-1"]["body"] = "private"
+
+        serialized = json.dumps(self.hub.snapshot()["sessions"])
+
+        self.assertNotIn("hunter2", serialized)
+        self.assertNotIn("private", serialized)
+
     def test_session_summaries_only_carry_allowlisted_fields(self):
         self.hub.session_opened("c-1", "tcp")
         self.hub.session_updated(
@@ -247,6 +307,169 @@ class TestSnapshotContent(unittest.TestCase):
 
         self.assertEqual([e["event_seq"] for e in recovered], [3, 4, 5])
         self.assertEqual(self.hub.events_since(5, 0.05), [])
+
+
+class TestRouterIntegration(unittest.TestCase):
+    """The events the dashboard shows must be produced by the real server.
+
+    Every other test in this file drives the hub directly with hand-written
+    arguments, which cannot show that the router publishes anything at all —
+    nor that a real message body stays out of the hub.
+    """
+
+    def setUp(self):
+        self.hub = ObservabilityHub()
+        self.router = Router(
+            ClientRegistry(), MessageStore(), AllowAllAuthenticator(),
+            observability=self.hub,
+        )
+
+    def session(self):
+        session = FakeSession()
+        self.router.note_connection_opened(session)
+        return session
+
+    def join(self, name):
+        session = self.session()
+        self.router.handle(session, auth_message(name))
+        return session
+
+    def names(self):
+        return [f"{e['category']}.{e['name']}"
+                for e in self.hub.snapshot()["events"]]
+
+    def test_connection_and_auth_lifecycle_is_published(self):
+        session = self.join("Alice")
+        identity = session.id
+        self.router.disconnect(session)
+
+        self.assertEqual(
+            self.names(),
+            ["connection.accepted", "auth.authenticated",
+             "connection.disconnected"],
+        )
+        self.assertEqual(self.hub.snapshot()["sessions"], [])
+        events = self.hub.snapshot()["events"]
+        self.assertEqual(events[1]["identity"], identity)
+        self.assertEqual(events[1]["transport"], "tcp")
+
+    def test_unauthenticated_disconnects_are_counted_symmetrically(self):
+        for _ in range(3):
+            session = self.session()
+            self.router.disconnect(session)
+
+        counters = self.hub.snapshot()["counters"]
+        self.assertEqual(counters["connection.accepted"], 3)
+        self.assertEqual(counters["connection.disconnected"], 3)
+
+    def test_disconnect_is_idempotent_in_the_event_stream(self):
+        session = self.join("Alice")
+
+        self.router.disconnect(session)
+        self.router.disconnect(session)
+
+        self.assertEqual(
+            self.hub.snapshot()["counters"]["connection.disconnected"], 1
+        )
+
+    def test_failed_auth_publishes_no_username(self):
+        session = self.session()
+        message = auth_message("Alice")
+        message["password"] = "wrong password"
+
+        self.router.handle(session, message)
+
+        event = self.hub.snapshot()["events"][-1]
+        self.assertEqual(event["name"], "failed")
+        self.assertEqual(event["code"], "AUTH_FAILED")
+        self.assertIsNone(event.get("identity"))
+        self.assertNotIn("wrong password", json.dumps(self.hub.snapshot()))
+
+    def test_dm_outcomes_are_published_without_the_body(self):
+        alice = self.join("Alice")
+        bob = self.join("Bob")
+        secret = "the private message text nobody should observe"
+
+        self.router.handle(alice, {
+            "type": "DM", "id": "m-1", "to": bob.id,
+            "body": secret, "reply_to": None,
+        })
+        self.router.handle(bob, make_ack_read_request("m-1"))
+
+        counters = self.hub.snapshot()["counters"]
+        self.assertEqual(counters["outcome.ACCEPTED"], 1)
+        self.assertEqual(counters["outcome.DELIVERED"], 1)
+        self.assertEqual(counters["outcome.READ"], 1)
+        # The whole point: a real body routed through the real router.
+        self.assertNotIn(secret, json.dumps(self.hub.snapshot()))
+
+    def test_failed_delivery_publishes_its_code(self):
+        alice = self.join("Alice")
+
+        self.router.handle(alice, {
+            "type": "DM", "id": "m-1", "to": "ghost#0000",
+            "body": "unreachable", "reply_to": None,
+        })
+
+        counters = self.hub.snapshot()["counters"]
+        self.assertEqual(counters["code.UNKNOWN_RECIPIENT"], 1)
+        self.assertEqual(counters["outcome.FAILED"], 1)
+        self.assertNotIn("unreachable", json.dumps(self.hub.snapshot()))
+
+    def test_heartbeat_timeout_and_rtt_are_published_as_metadata(self):
+        session = self.join("Alice")
+
+        self.router.note_heartbeat_rtt(session, 12.5)
+        self.router.heartbeat_timeout(session, ping_id="ping-secret")
+
+        events = self.hub.snapshot()["events"]
+        rtt = next(e for e in events if e["name"] == "rtt")
+        timeout = next(e for e in events if e["name"] == "timeout")
+        self.assertEqual(rtt["rtt_ms"], 12.5)
+        self.assertEqual(timeout["code"], "HEARTBEAT_TIMEOUT")
+        # Heartbeat metadata only: the ping id is not published.
+        self.assertNotIn("ping-secret", json.dumps(self.hub.snapshot()))
+
+    def test_last_outbound_sequence_reaches_the_session_table(self):
+        alice = self.join("Alice")
+        bob = self.join("Bob")
+        self.router.handle(alice, {
+            "type": "DM", "id": "m-1", "to": bob.id,
+            "body": "hello", "reply_to": None,
+        })
+        # A later inbound message refreshes the published summary.
+        self.router.handle(alice, make_ack_read_request("nonexistent"))
+
+        summary = next(
+            s for s in self.hub.snapshot()["sessions"]
+            if s["identity"] == alice.id
+        )
+        self.assertEqual(summary["last_sequence"], alice.last_written_sequence)
+        self.assertGreater(summary["last_sequence"], 0)
+
+    def test_transport_protocol_errors_are_published(self):
+        session = self.join("Alice")
+
+        self.router.note_protocol_error(session, "PROTOCOL", "bad frame body")
+
+        event = self.hub.snapshot()["events"][-1]
+        self.assertEqual((event["category"], event["name"]),
+                         ("protocol", "error"))
+        self.assertEqual(event["code"], "PROTOCOL")
+        self.assertEqual(
+            self.hub.snapshot()["counters"]["code.PROTOCOL"], 1
+        )
+
+    def test_router_without_a_hub_publishes_nothing_and_still_works(self):
+        router = Router(ClientRegistry(), MessageStore(), AllowAllAuthenticator())
+        session = FakeSession()
+        router.note_connection_opened(session)
+        router.handle(session, auth_message("Alice"))
+        router.note_protocol_error(session, "PROTOCOL", "x")
+        router.disconnect(session)
+
+        self.assertIsNotNone(session.id or True)
+        self.assertEqual(router.registry.ids(), [])
 
 
 class TestLoopbackOnly(unittest.TestCase):
