@@ -2,8 +2,86 @@
 
 ## Phase just completed
 
-**Phase 5 — Bounded reconnect and client outcome state.** (Phase 4 and the
-Phase 4a write-deadline fix are recorded below.)
+**Phase 6 — Terminal control-character sanitization.** (Phases 4, 4a and 5 are
+recorded below.)
+
+### Files modified in Phase 6
+
+`client.py`, `tests/test_client.py`, `docs/security.md`.
+
+`_sanitize_terminal_text()` renders control sequences visibly instead of
+letting them drive the terminal: LF/CR/TAB as `\n`/`\r`/`\t`, C0 + ESC + BEL +
+DEL + C1 as `\xNN`, and the twelve Unicode bidi controls as `\uXXXX`. Ordinary
+Unicode is untouched. It is applied at 29 call sites covering every remotely
+controlled value that reaches the terminal: DM and reply bodies, reply authors
+and quoted originals, receipt context (message ids, recipients, stored bodies),
+server error codes and details, peer and session identifiers, roster entries in
+both the `CLIENT_LIST` and `.list` paths, and protocol/connection diagnostics.
+Sanitization happens before `_print_receipt()`, which keeps its narrow-console
+encoding fallback.
+
+### Test results
+
+```
+python certs/make_certs.py      -> wrote certs/dev.key and certs/dev.crt
+python selftest.py              -> Ran 275 tests, OK
+python -m unittest discover -s tests -v
+                                -> Ran 275 tests, OK
+```
+
+Up from 254. Three extra consecutive selftest runs passed.
+
+### Test strength, measured rather than asserted
+
+Every sanitization test was confirmed to fail with `_sanitize_terminal_text()`
+neutered to a passthrough. Beyond that, a per-call-site mutation sweep
+(identity-substitutes one call site at a time and reruns `tests.test_client`)
+initially killed only 9 of 29 sites — the tests proved the feature worked but
+would not have caught a regression that dropped sanitization from most
+individual sites. After adding targeted tests the sweep kills **22 of 29**.
+
+The 7 survivors are equivalent mutants, not gaps:
+
+- Four are `msg['code']`, which protocol validation constrains to a fixed enum
+  (`WIRE_ERROR_CODES` / `DM_FAILURE_CODES`), so no hostile value can reach them
+  through a validated message; sanitizing them is defence-in-depth against a
+  future unvalidated path.
+- `client.py:339` renders a `ProtocolError` whose message embeds remote data
+  via `!r`, which already escapes control characters, so the mutation is
+  invisible by construction.
+- `client.py:572` and `:591` render exception text in the controller; the same
+  category is killed at `:343`.
+
+### Review
+
+A review subagent returned APPROVED with no genuine defects, having
+independently swept all 1,114,112 code points through the classifier (zero raw
+C0/DEL/C1/bidi outputs), confirmed the 12 bidi controls are exactly Unicode's
+`Bidi_Control=Yes` set, traced provenance of all 24 output sites, and verified
+the four unsanitized interpolations are provably local. It also confirmed the
+two carried-over items: the `security.md` O(K*N) claim matches what
+`_broadcast_client_list()` actually does, and the reconnect parity test now
+fails when `client.RECONNECT_DELAYS` changes. The mutation gap above was its
+one substantive finding and is now addressed.
+
+### Deviations worth recording
+
+- Escaping is not injective: a body containing the literal text `\x1b` renders
+  the same as a real ESC. Cosmetically ambiguous, but it cannot drive the
+  terminal or forge a line.
+- Non-bidi invisible format characters (zero-width space/joiners, U+FEFF, tag
+  characters) pass through by design — the plan asked for bidi override and
+  isolate controls, and none of the others drive a terminal.
+- `display()`'s DM/roster/error lines still use bare `print()` rather than
+  `_print_receipt()`, so a CJK body on a cp1252 console can still raise
+  `UnicodeEncodeError`. Pre-existing, and the plan scopes `_print_receipt()` to
+  receipt context.
+
+---
+
+## Phase 5 — Bounded reconnect and client outcome state
+
+(Phase 4 and the Phase 4a write-deadline fix are recorded below.)
 
 ### Files modified in Phase 5
 
@@ -312,7 +390,21 @@ stall is timing-dependent — whether a small PING fills the buffer depends on
 socket auto-tuning — which is why the committed coverage uses a stalling-send
 harness rather than kernel buffer manipulation.
 
+## Open items to close before the Phase 10 evidence run
+
+- **Reconnect misdirection (terminal).** Commands typed during backoff are
+  queued and execute against the *next* connection generation, so a
+  `.msg <old-id>` can reach whoever now holds that connection-scoped
+  `username#NNNN`. This is a confidentiality issue, documented in the
+  `docs/security.md` threat table and marked open. The browser is unaffected
+  because it disables composing while disconnected; the terminal has no
+  equivalent, so this is also a client divergence. Fix by reusing `.retry`'s
+  roster guard for `.msg`, or by refusing commands while offline.
+- **`OutgoingHistory` is unbounded** for the process lifetime.
+
 ## Next phase
 
-**Phase 6 — Terminal control-character sanitization** (`client.py`,
-`tests/test_client.py`, `docs/security.md`).
+**Phase 7 — Read-only live observability dashboard** (new
+`relay/observability.py`, `server.py`, hooks in auth/router/transports/
+heartbeat, new `web/observe.{html,js,css}`, new `tests/test_observability.py`,
+`tests/test_server.py`).
