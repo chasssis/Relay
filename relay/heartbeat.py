@@ -151,7 +151,12 @@ class HeartbeatMonitor:
                 self._rtt_ms = max(0.0, (now - sent_at) * 1000.0)
                 self._session.heartbeat_rtt_ms = self._rtt_ms
             self._pongs_matched += 1
+            rtt_ms = self._rtt_ms
         self._pong.set()
+        # Outside the monitor lock, and metadata only: never the ping id.
+        note = getattr(self._router, "note_heartbeat_rtt", None)
+        if note is not None and rtt_ms is not None:
+            note(self._session, rtt_ms)
         return True
 
     def snapshot(self) -> dict:

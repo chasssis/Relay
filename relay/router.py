@@ -48,6 +48,7 @@ class Router:
         auth_timeout: float = 10.0,
         clock: Callable[[], float] = time.monotonic,
         heartbeat_factory: Callable[[ClientSession, "Router"], object] | None = None,
+        observability=None,
     ) -> None:
         if not math.isfinite(auth_timeout) or auth_timeout <= 0:
             raise ValueError("auth_timeout must be a positive finite number")
@@ -59,6 +60,7 @@ class Router:
         # Heartbeats are opt-in so unit tests and tools do not start workers
         # they never observe; server.py supplies the production factory.
         self._heartbeat_factory = heartbeat_factory
+        self._observability = observability
         self._lock = threading.Lock()
         # Serialize send-versus-close per session without letting a slow
         # transport hold the global state lock.
@@ -124,15 +126,25 @@ class Router:
                 ))
 
         # Transport methods may block. Never invoke them while _lock is held.
+        # Observability publication is bounded and lock-free, but it lives out
+        # here with the transport work for the same reason.
         if close_session:
             self._close(session)
         if send_action is not None:
             self._send(*send_action)
+            self._observe_send_action(session, msg, send_action, delivery)
         if delivery is not None:
             recipient, routed, sender, msg_id, recipient_id = delivery
             if self._send(recipient, routed):
                 if self.store.mark_delivered(msg_id):
                     self._send(sender, make_dm_outcome(msg_id, "DELIVERED"))
+                    self._observe(
+                        "dm", "delivered",
+                        msg_id=msg_id, outcome="DELIVERED",
+                        identity=recipient_id,
+                        connection_id=recipient.connection_id,
+                        transport=recipient.transport,
+                    )
             else:
                 self._delivery_failed(
                     recipient,
@@ -162,6 +174,61 @@ class Router:
         self._close(session)
         return True
 
+    # -- observability -----------------------------------------------------
+
+    def _observe(self, category: str, name: str, **fields) -> None:
+        """Publish one event. Callers must not hold ``_lock``: the hub's
+        contract is non-blocking, but keeping publication outside the global
+        lock preserves that guarantee even if the hub is ever replaced."""
+        if self._observability is not None:
+            self._observability.publish(category, name, **fields)
+
+    def _observe_session(self, method: str, *args, **fields) -> None:
+        if self._observability is not None:
+            getattr(self._observability, method)(*args, **fields)
+
+    def note_connection_opened(self, session: ClientSession) -> None:
+        """Called by a transport once a connection exists, before any auth."""
+        self._observe_session(
+            "session_opened", session.connection_id, session.transport
+        )
+        self._observe(
+            "connection", "accepted",
+            connection_id=session.connection_id,
+            transport=session.transport,
+        )
+
+    def _observe_send_action(
+        self, session: ClientSession, msg: dict, send_action, delivery
+    ) -> None:
+        """Report the outcome or error a dispatched message produced."""
+        if self._observability is None:
+            return
+        target, response = send_action
+        common = {
+            "connection_id": session.connection_id,
+            "transport": session.transport,
+            "identity": session.id,
+        }
+        if response["type"] == "DM_OUTCOME":
+            self._observe(
+                "dm", response["outcome"].lower(),
+                msg_id=response["msg_id"],
+                outcome=response["outcome"],
+                code=response["code"],
+                detail=response["detail"],
+                severity="error" if response["outcome"] == "FAILED" else "info",
+                **({} if response["outcome"] == "READ" else common),
+            )
+        elif response["type"] == "ERROR":
+            self._observe(
+                "protocol", "error",
+                code=response["code"],
+                detail=response["detail"],
+                severity="warning",
+                **common,
+            )
+
     # -- heartbeat ---------------------------------------------------------
 
     def send_heartbeat(self, session: ClientSession, msg: dict) -> bool:
@@ -183,8 +250,30 @@ class Router:
             request_id=ping_id,
             fatal=True,
         ))
+        self._observe(
+            "heartbeat", "timeout",
+            connection_id=session.connection_id,
+            transport=session.transport,
+            identity=session.id,
+            code=CODE_HEARTBEAT_TIMEOUT,
+            detail=detail,
+            severity="warning",
+        )
         self.disconnect(session)
         self._close(session)
+
+    def note_heartbeat_rtt(self, session: ClientSession, rtt_ms: float) -> None:
+        """Publish heartbeat metadata only — never a ping id or payload."""
+        self._observe_session(
+            "session_updated", session.connection_id, rtt_ms=rtt_ms
+        )
+        self._observe(
+            "heartbeat", "rtt",
+            connection_id=session.connection_id,
+            transport=session.transport,
+            identity=session.id,
+            rtt_ms=rtt_ms,
+        )
 
     def heartbeat_snapshot(self, session: ClientSession) -> dict | None:
         """Return metadata for observability, or None when no worker exists."""
@@ -259,6 +348,15 @@ class Router:
                 "authentication failed",
                 fatal=True,
             ))
+            # Deliberately no username: a rejected credential is not a public
+            # identity, and the audit log already records the canonical name.
+            self._observe(
+                "auth", "failed",
+                connection_id=session.connection_id,
+                transport=session.transport,
+                code=CODE_AUTH_FAILED,
+                severity="warning",
+            )
             self._close(session)
             return
 
@@ -315,6 +413,16 @@ class Router:
         if sent:
             session.mark_authenticated()
             self._start_heartbeat(session)
+            self._observe_session(
+                "session_updated", session.connection_id,
+                identity=assigned_id, state="authenticated",
+            )
+            self._observe(
+                "auth", "authenticated",
+                connection_id=session.connection_id,
+                transport=session.transport,
+                identity=assigned_id,
+            )
         else:
             self._close(session)
         self._broadcast_client_list()
@@ -336,6 +444,13 @@ class Router:
                 should_close = True
         if should_close:
             self._close(session)
+            self._observe(
+                "connection", "disconnected",
+                connection_id=session.connection_id,
+                transport=session.transport,
+                identity=client_id,
+            )
+        self._observe_session("session_closed", session.connection_id)
         if broadcast:
             self._broadcast_client_list()
 

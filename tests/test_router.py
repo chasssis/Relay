@@ -1085,8 +1085,17 @@ class TestBoundedWriteDeadline(unittest.TestCase):
             self.wait_for(lambda: router.registry.ids() == [healthy.id]),
             f"roster still contains a ghost: {router.registry.ids()}",
         )
-        final = [m for m in healthy.sent if m["type"] == "CLIENT_LIST"][-1]
-        self.assertEqual(final["clients"], [healthy.id])
+
+        # The eviction broadcast is sent after the registry is updated, so wait
+        # for it to land rather than sampling the moment the registry settles.
+        def roster_delivered():
+            rosters = [m for m in healthy.sent if m["type"] == "CLIENT_LIST"]
+            return bool(rosters) and rosters[-1]["clients"] == [healthy.id]
+
+        self.assertTrue(
+            self.wait_for(roster_delivered),
+            f"healthy peer never saw the eviction: {healthy.sent}",
+        )
 
     def test_expired_roster_write_evicts_instead_of_leaving_a_ghost(self):
         router = Router(ClientRegistry(), MessageStore(), AllowAllAuthenticator())

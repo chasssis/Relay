@@ -58,6 +58,7 @@ def serve_ws(host: str, port: int, router: Router,
         # broken frame and corrupts the stream for that client.
         set_write_deadline(conn.socket, write_deadline)
         session = WSSession(conn)
+        router.note_connection_opened(session)
 
         def handle_raw(raw) -> bool:
             message = None

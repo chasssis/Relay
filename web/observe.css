@@ -1,0 +1,97 @@
+:root {
+  --bg: #0d1117;
+  --panel: #161b22;
+  --line: #30363d;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --accent: #58a6ff;
+  --warn: #d29922;
+  --error: #f85149;
+  --ok: #3fb950;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 1.5rem;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+h1 { margin: 0; font-size: 1.2rem; color: var(--accent); }
+h2 { font-size: .95rem; color: var(--accent); margin: 0 0 .5rem; }
+
+header p { margin: .35rem 0; }
+.note { color: var(--muted); max-width: 70ch; }
+
+#link { color: var(--muted); }
+#link[data-state="live"] { color: var(--ok); }
+#link[data-state="offline"] { color: var(--error); }
+
+main { display: grid; gap: 1.5rem; margin-top: 1.5rem; }
+
+section {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 1rem;
+}
+
+/* Wide tables scroll inside their own container; the page never does. */
+.scroll { overflow-x: auto; }
+
+.tiles {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+.tiles li {
+  min-width: 7rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: .5rem .75rem;
+}
+.tiles strong { display: block; font-size: 1.4rem; color: var(--accent); }
+.tiles span { color: var(--muted); font-size: .8rem; }
+
+table { border-collapse: collapse; width: 100%; min-width: 40rem; }
+th, td {
+  border-bottom: 1px solid var(--line);
+  padding: .35rem .6rem;
+  text-align: left;
+  white-space: nowrap;
+}
+th { color: var(--muted); font-weight: normal; }
+td:last-child { white-space: normal; word-break: break-word; }
+
+/* Severity and state are readable from their text; colour only reinforces. */
+[data-severity="warning"] { color: var(--warn); }
+[data-severity="error"] { color: var(--error); }
+[data-state="authenticated"] { color: var(--ok); }
+[data-state="unauthenticated"] { color: var(--muted); }
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem 1rem;
+  align-items: center;
+  margin-bottom: .75rem;
+}
+.filters label { color: var(--muted); }
+select {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: .2rem .4rem;
+  font: inherit;
+}
+
+@media (max-width: 700px) {
+  body { padding: 1rem; }
+}

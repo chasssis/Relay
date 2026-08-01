@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>relay :: observe</title>
+<link rel="stylesheet" href="/observe.css">
+</head>
+<body>
+<header>
+  <h1>relay::observe</h1>
+  <p id="link" role="status">connecting ...</p>
+  <p class="note">
+    Read-only. Loopback only. This page cannot change server state or arm
+    faults. Message bodies and passwords are never published here.
+  </p>
+</header>
+
+<main>
+  <section aria-labelledby="totals-head">
+    <h2 id="totals-head">totals</h2>
+    <ul id="totals" class="tiles"></ul>
+  </section>
+
+  <section aria-labelledby="sessions-head">
+    <h2 id="sessions-head">active sessions</h2>
+    <div class="scroll">
+      <table id="sessions">
+        <thead>
+          <tr>
+            <th scope="col">connection</th>
+            <th scope="col">transport</th>
+            <th scope="col">identity</th>
+            <th scope="col">state</th>
+            <th scope="col">age</th>
+            <th scope="col">idle</th>
+            <th scope="col">rtt</th>
+            <th scope="col">last seq</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section aria-labelledby="counters-head">
+    <h2 id="counters-head">outcomes and codes</h2>
+    <div class="scroll">
+      <table id="counters">
+        <thead>
+          <tr><th scope="col">counter</th><th scope="col">total</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section aria-labelledby="events-head">
+    <h2 id="events-head">recent events</h2>
+    <div class="filters">
+      <label for="filter-category">category</label>
+      <select id="filter-category">
+        <option value="">all</option>
+        <option value="server">server</option>
+        <option value="connection">connection</option>
+        <option value="auth">auth</option>
+        <option value="dm">dm</option>
+        <option value="heartbeat">heartbeat</option>
+        <option value="protocol">protocol</option>
+        <option value="fault">fault</option>
+      </select>
+      <label for="filter-severity">severity</label>
+      <select id="filter-severity">
+        <option value="">all</option>
+        <option value="info">info</option>
+        <option value="warning">warning</option>
+        <option value="error">error</option>
+      </select>
+      <label for="filter-transport">transport</label>
+      <select id="filter-transport">
+        <option value="">all</option>
+        <option value="tcp">tcp</option>
+        <option value="ws">ws</option>
+      </select>
+    </div>
+    <div class="scroll">
+      <table id="events">
+        <thead>
+          <tr>
+            <th scope="col">#</th>
+            <th scope="col">time</th>
+            <th scope="col">severity</th>
+            <th scope="col">category</th>
+            <th scope="col">event</th>
+            <th scope="col">transport</th>
+            <th scope="col">connection</th>
+            <th scope="col">identity</th>
+            <th scope="col">code</th>
+            <th scope="col">detail</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script src="/observe.js"></script>
+</body>
+</html>

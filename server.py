@@ -21,6 +21,7 @@ from relay.heartbeat import (
     DEFAULT_PONG_DEADLINE,
     make_heartbeat_factory,
 )
+from relay.observability import ObservabilityHub, ObservabilityServer
 from relay.registry import ClientRegistry
 from relay.router import Router
 from relay.store import MessageStore
@@ -85,6 +86,23 @@ def _start_ws_listener(
     raise failure
 
 
+def _audit_sink(path: Path, hub):
+    """Write the JSONL audit record, then mirror a redacted event to the hub."""
+    log = JsonAuditLog(path)
+
+    def sink(event: str, username: str, peer: str | None) -> None:
+        log(event, username, peer)
+        if hub is not None:
+            # Username only, never the password or the raw AUTH message.
+            hub.publish(
+                "auth", event,
+                identity=username,
+                severity="warning" if event != "auth_success" else "info",
+            )
+
+    return sink
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Relay chat server")
     parser.add_argument("--host", default="0.0.0.0")
@@ -116,6 +134,14 @@ def main() -> None:
         default=DEFAULT_PONG_DEADLINE,
         help="seconds a client has to answer a PING with a matching PONG",
     )
+    parser.add_argument(
+        "--observe-port",
+        type=int,
+        default=None,
+        help="serve the read-only dashboard on this loopback port "
+             "(disabled by default; never binds a remote address - use an "
+             "SSH local-forward to view it from another host)",
+    )
     parser.add_argument("--ws-port", type=int, default=12001)
     parser.add_argument(
         "--ws-origin",
@@ -134,14 +160,17 @@ def main() -> None:
             f"{exc}. Create an account with: "
             f"python tools/manage_users.py --file {args.users} add <username>"
         )
+    hub = ObservabilityHub() if args.observe_port is not None else None
     authenticator = Authenticator(
-        store, audit=JsonAuditLog(Path(args.audit_log))
+        store,
+        audit=_audit_sink(Path(args.audit_log), hub),
     )
     router = Router(
         ClientRegistry(),
         MessageStore(),
         authenticator,
         auth_timeout=args.auth_timeout,
+        observability=hub,
         heartbeat_factory=make_heartbeat_factory(
             interval=args.heartbeat_interval,
             pong_deadline=args.heartbeat_timeout,
@@ -176,7 +205,21 @@ def main() -> None:
             )
         except Exception as exc:
             parser.error(f"WebSocket listener failed to start: {exc}")
-    serve_tcp(args.host, args.port, router, ssl_context=ssl_context)
+    observer = None
+    if hub is not None:
+        try:
+            observer = ObservabilityServer(hub, args.observe_port)
+        except (OSError, ValueError) as exc:
+            parser.error(f"observability listener failed to start: {exc}")
+        observer.start()
+        hub.publish("server", "started", detail=f"observing on {observer.port}")
+        print(f"[observe] read-only dashboard on "
+              f"http://127.0.0.1:{observer.port} (loopback only)")
+    try:
+        serve_tcp(args.host, args.port, router, ssl_context=ssl_context)
+    finally:
+        if observer is not None:
+            observer.stop()
 
 
 if __name__ == "__main__":

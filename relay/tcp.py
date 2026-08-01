@@ -60,6 +60,7 @@ def _client_loop(
         sock,
         connected_at_monotonic=connected_at_monotonic,
     )
+    router.note_connection_opened(session)
     decoder = FrameDecoder()
     failed_message = None
     try:
