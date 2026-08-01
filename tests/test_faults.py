@@ -18,6 +18,16 @@ class FakeSession(ClientSession):
         super().__init__("tcp")
         self.sent = []
         self.closed = False
+        # Every send_server call, including ones refused because the session is
+        # already closed. send_server raises on closed_event before reaching
+        # _send_wire, so recording here is the only way to see that the
+        # delivery write was genuinely ATTEMPTED against a closed transport -
+        # which is what distinguishes the real failure path from a fake error.
+        self.write_attempts = []
+
+    def send_server(self, message):
+        self.write_attempts.append(message["type"])
+        return super().send_server(message)
 
     def _send_wire(self, msg):
         if self.closed:
@@ -93,24 +103,42 @@ class TestOneShotInjector(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     OneShotDeliveryFailure(value)
 
-    def test_should_fail_never_touches_the_router_lock(self):
-        # The hook is called from the routing path, in a codebase whose central
-        # invariant is that no foreign work happens under Router._lock.
+    def test_the_hook_is_not_called_under_the_router_lock(self):
+        """Probe from *inside* should_fail, on a real routed delivery.
+
+        Calling should_fail() standalone and then checking an uncontended lock
+        proves nothing: it passes even if the router wraps the hook in
+        `with self._lock`. The probe has to run where the hook actually runs.
+        """
         router = Router(ClientRegistry(), MessageStore(), AllowAllAuthenticator())
-        injector = OneShotDeliveryFailure(1)
-        acquired = []
 
-        def probe():
-            acquired.append(router._lock.acquire(timeout=1))
-            if acquired[-1]:
-                router._lock.release()
+        class LockProbingInjector:
+            enabled = True
 
-        injector.should_fail("c-1")
-        thread = threading.Thread(target=probe)
-        thread.start()
-        thread.join(2)
+            def __init__(self):
+                self.acquired = None
 
-        self.assertEqual(acquired, [True])
+            def should_fail(self, connection_id):
+                # If the router held _lock here, this would block and fail.
+                self.acquired = router._lock.acquire(timeout=1)
+                if self.acquired:
+                    router._lock.release()
+                return False
+
+        probe = LockProbingInjector()
+        router.faults = probe
+
+        alice = FakeSession()
+        bob = FakeSession()
+        router.handle(alice, auth_message("Alice"))
+        router.handle(bob, auth_message("Bob"))
+        router.handle(alice, {
+            "type": "DM", "id": "m-1", "to": bob.id,
+            "body": "hello", "reply_to": None,
+        })
+
+        self.assertIs(probe.acquired, True,
+                      "the fault hook ran while Router._lock was held")
 
 
 class TestInjectedDeliveryFailure(unittest.TestCase):
@@ -266,6 +294,90 @@ class TestInjectedDeliveryFailure(unittest.TestCase):
         outcomes = [m["outcome"] for m in alice.sent
                     if m["type"] == "DM_OUTCOME"]
         self.assertNotIn("FAILED", outcomes)
+
+
+    def test_the_delivery_write_is_actually_attempted_against_a_closed_peer(self):
+        """The headline criterion: a real failure path, not a fabricated error.
+
+        A fake implementation that skipped the write and called
+        _delivery_failed() directly would produce an identical outcome message
+        and an identically closed recipient, so neither of those can tell the
+        two apart. What distinguishes them is that the real path still ATTEMPTS
+        the delivery write and has it rejected by the closed transport.
+        """
+        router = self.build(faults=OneShotDeliveryFailure(1))
+        alice = self.join(router, "Alice")
+        bob = self.join(router, "Bob")
+
+        self.dm(router, alice, bob.id, "m-1")
+
+        self.assertIn("DM", bob.write_attempts,
+                      "the delivery write was never attempted")
+        # Attempted, and refused by the closed transport rather than delivered.
+        self.assertTrue(bob.closed)
+        self.assertEqual([m for m in bob.sent if m["type"] == "DM"], [])
+
+    def test_the_close_happens_before_the_write_not_after(self):
+        # Ordering matters: closing after a successful write would deliver the
+        # message and then evict, which is a different scenario entirely.
+        router = self.build(faults=OneShotDeliveryFailure(1))
+        alice = self.join(router, "Alice")
+        bob = self.join(router, "Bob")
+        delivered_before_close = []
+
+        original = bob._close_wire
+
+        def record_close():
+            delivered_before_close.append(
+                [m for m in bob.sent if m["type"] == "DM"]
+            )
+            original()
+
+        bob._close_wire = record_close
+
+        self.dm(router, alice, bob.id, "m-1")
+
+        self.assertEqual(delivered_before_close, [[]],
+                         "the recipient was closed after receiving the DM")
+
+    def test_invalid_dms_do_not_consume_the_trigger(self):
+        # "Otherwise-valid" is load-bearing: a rejected DM never reaches a
+        # recipient write, so it must not spend the one shot. Without this,
+        # moving the hook before validation would break the demo silently.
+        router = self.build(faults=OneShotDeliveryFailure(2))
+        alice = self.join(router, "Alice")
+        bob = self.join(router, "Bob")
+
+        self.dm(router, alice, "ghost#0000", "m-unknown")   # unknown recipient
+        self.assertEqual(router.faults.deliveries, 0)
+
+        self.dm(router, alice, bob.id, "m-1")               # valid: counts
+        self.assertEqual(router.faults.deliveries, 1)
+
+        self.dm(router, alice, bob.id, "m-1")               # duplicate id
+        self.assertEqual(router.faults.deliveries, 1)
+
+        router.handle(alice, {                               # invalid reply
+            "type": "DM", "id": "m-bad-reply", "to": bob.id,
+            "body": "x", "reply_to": "nonexistent",
+        })
+        self.assertEqual(router.faults.deliveries, 1)
+
+        # The next *valid* delivery is still the one that fires.
+        self.dm(router, alice, bob.id, "m-2")
+        self.assertEqual(self.outcomes(alice, "m-2")[-1]["outcome"], "FAILED")
+
+    def test_a_genuine_write_failure_consumes_the_trigger(self):
+        # It was a valid delivery at decision time, so it counts; this keeps
+        # the count deterministic rather than dependent on peer health.
+        router = self.build(faults=OneShotDeliveryFailure(2))
+        alice = self.join(router, "Alice")
+        dead = self.join(router, "Dead", session=DeadPeerSession())
+
+        self.dm(router, alice, dead.id, "m-1")
+
+        self.assertEqual(router.faults.deliveries, 1)
+        self.assertTrue(router.faults.armed)
 
 
 if __name__ == "__main__":

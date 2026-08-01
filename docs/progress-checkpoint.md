@@ -2,8 +2,120 @@
 
 ## Phase just completed
 
-**Phase 7 — Read-only live observability dashboard.** (Phases 4, 4a, 5 and 6
-are recorded below.)
+**Phase 9 — Controlled one-shot delivery failure.** (Phases 4-8 are recorded
+below.)
+
+### Phase 8 — Safe insecure mode (summary)
+
+`relay/netaddr.py` is the single definition of "loopback" for *bind addresses*:
+wildcards detected structurally via `is_unspecified`, **every** resolved address
+required to be loopback rather than any, IPv4-mapped IPv6 unmapped explicitly.
+`--insecure` on the default `0.0.0.0` is refused; both transports re-check the
+address actually bound; `--dangerously-allow-insecure-remote` is the only way
+past, and the browser gets no override at all. Both transports now derive their
+socket family from that resolution, so `::1` binds instead of being blessed by
+the gate and rejected by the listener. The client and benchmark tool re-check
+`getpeername()` after connect and abort **before** the AUTH frame is written.
+
+### Phase 9 — Fault injection
+
+`relay/faults.py`: a default no-op injector and a thread-safe
+`OneShotDeliveryFailure(trigger_on=N)`. It never fabricates an error — it closes
+the recipient's transport immediately before the delivery write and lets the
+router's ordinary send-failure path produce the eviction and the correlated
+`DM_OUTCOME/FAILED: DELIVERY_FAILED`.
+
+Three properties are load-bearing, each proven by mutation:
+
+- **What counts.** Only the write that delivers a DM to its recipient session.
+  Not `DM_OUTCOME/ACCEPTED`, not a forwarded `READ`, not a `PING`, not a roster
+  broadcast — all writes to a client, none of them deliveries. Bob's `ACK_READ`
+  of message 1 produces a write to Alice; counting it would fire
+  `--fail-delivery-on 2` on the wrong message in the one scenario this phase
+  exists to demonstrate. Invalid DMs (duplicate id, unknown recipient, invalid
+  reply) never reach a recipient write and so never spend the shot.
+- **Check-and-disarm is one critical section**, so concurrent deliveries at N-1
+  cannot both fire and a re-entrant path cannot fire twice.
+- **Arming happens after the bind**: parse → pre-flight resolve → bind →
+  `getsockname()` confirms loopback → arm. Arming on the pre-flight alone would
+  rebuild the DNS TOCTOU Phase 8 closed, in the feature that must never be
+  reachable remotely.
+
+### Test results
+
+```
+python selftest.py -> summary: 398 run, 0 skipped, 0 failed, 0 errors
+```
+
+Reported as *run / skipped / exit status*, not just "passing" — see below.
+
+### The testing infrastructure changed, and it changes what the numbers mean
+
+Two mechanisms were added because the suite had been structurally blind to
+whole classes of failure:
+
+**A thread-leak guard.** A test that leaks a running thread fails no assertion
+and prints `OK`; if that thread is parked on stdin, the interpreter then aborts
+at shutdown and the process exits 139 with the summary still green. That
+happened here, and only the exit code caught it. Leaks are also
+timing-dependent, so a leaked worker can pass nine runs and crash the tenth —
+which reads as flake rather than as the defect it is. `selftest.py` now
+snapshots `threading.enumerate()` around every test and fails the test that
+leaked, by name. It immediately found a real ordering bug: `serve_ws` signalled
+its readiness event *before* creating its stop-watcher thread, so "ready" did
+not mean ready.
+
+**Skips are a first-class number.** A skipped test is a test that cannot fail,
+which puts it in the same bucket as a vacuous assertion. The browser tests —
+including the `ws://` security gate — had been skipping on the *entire* CI
+matrix for lack of Node while still contributing to a green build. Node is now
+installed on CI and the build fails unless the skip count is zero. Every skip in
+the tree is environment-gated (Node, websockets, generated certs), so the check
+is on the total rather than per-gate.
+
+### Review, and what it found
+
+The Phase 9 review returned INCOMPLETE on four findings, all valid:
+
+1. **`test_should_fail_never_touches_the_router_lock` could not fail.** It
+   called the injector standalone and then checked an uncontended lock, which
+   passes even if the router wraps the hook in `with self._lock` — and the
+   reviewer demonstrated exactly that mutation leaving the suite green. It now
+   probes from *inside* `should_fail`, on a real routed delivery.
+2. **Nothing distinguished the real failure path from a fake error** — the
+   phase's headline criterion. A fake implementation that skipped the write and
+   called `_delivery_failed()` directly produced an identical outcome message
+   and an identically closed recipient, so all 14 tests passed. The recipient
+   fixture now records write *attempts*, and a test asserts the delivery write
+   was genuinely attempted against the closed transport. A second test asserts
+   the close happens *before* the write, not after.
+3. **The WebSocket bind was not loopback-gated when faults were armed with
+   TLS.** `require_loopback` for `serve_ws` was tied to `--insecure` only, and
+   `serve_ws` binds *before* `arm_faults` runs — so the entire TOCTOU that
+   `arm_faults` exists to close was still open on the other listener. This was a
+   real hole, not a test gap. Fixed and tested; `docs/security.md` claimed
+   coverage it did not have and has been corrected.
+4. **The negative half of "otherwise-valid" was unpinned** — nothing asserted
+   that an invalid DM leaves the count untouched, so moving the hook before
+   validation would have broken the demo silently.
+
+### Open items to close before the evidence run
+
+- **Reconnect misdirection (terminal).** Commands typed during backoff execute
+  against the *next* connection generation, so `.msg <old-id>` can reach whoever
+  now holds that connection-scoped id. Documented in the `docs/security.md`
+  threat table and marked open. The browser is unaffected — it disables
+  composing while disconnected — so this is also a client divergence.
+- **`OutgoingHistory` is unbounded** for the process lifetime.
+- **No real-socket fault test.** Every fault test is in-process against a
+  `FakeSession`. The router-level path is the same code, and browser reconnect
+  is transitively covered by the Phase 5/7 reconnect tests, but the criterion
+  "drives browser reconnect" is not *demonstrated* until the Phase 10 evidence
+  run does it end to end.
+
+---
+
+## Phase 7 — Read-only live observability dashboard
 
 ### Files added/modified in Phase 7
 
@@ -533,9 +645,14 @@ harness rather than kernel buffer manipulation.
 
 ## Next phase
 
-**Phase 8 — Safe insecure mode** (`server.py`, `client.py`, `web/chat.js`,
-`tools/measure_latency.py`, `tests/test_server.py`, client/tool tests,
-`README.md`).
+**Phase 10 — Automated testing and CI expansion**, then the controlled failure
+execution and evidence run.
+
+Open Phase 10 with the skip audit: 17 skip sites across 4 environment gates
+(Node ×14, websockets, generated certs). All are zero on the development
+machine and CI now fails on any skip, but the Playwright e2e job the evidence
+run leans on is new dependency surface with the same failure mode — a job that
+silently skips is a job that proves nothing.
 
 Carried into Phase 8 from reading the tree:
 

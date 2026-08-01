@@ -250,6 +250,43 @@ class TestServerStartup(unittest.TestCase):
                 )
                 self.assertIn("must be 1 or greater", message)
 
+    def run_with_ws(self, *argv):
+        """Run main() capturing the WebSocket listener's keyword arguments."""
+        captured = {}
+
+        def fake_ws(target, **kwargs):
+            captured["ws"] = kwargs
+
+        with (
+            patch.object(sys, "argv", ["server.py", *argv]),
+            patch.object(server.PasswordStore, "from_file", return_value=object()),
+            patch.object(server, "_start_ws_listener", side_effect=fake_ws),
+            patch.object(server, "serve_tcp"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            server.main()
+        return captured["ws"]
+
+    def test_fault_injection_gates_the_websocket_bind_too(self):
+        # Requirement 3 says EVERY relay bind must be loopback. serve_ws binds
+        # and starts serving before arm_faults runs, so leaving it ungated
+        # would put the whole TOCTOU that arm_faults closes on the other
+        # listener: a name resolving loopback at pre-flight and remote at the
+        # WS bind would yield an armed injector on a reachable listener.
+        # Note there is no --insecure here: TLS must not exempt the WS bind.
+        kwargs = self.run_with_ws(
+            "--host", "127.0.0.1",
+            "--enable-local-fault-injection", "--fail-delivery-on", "2",
+        )
+
+        self.assertTrue(kwargs["require_loopback"])
+
+    def test_the_websocket_bind_is_not_gated_without_faults_or_insecure(self):
+        # The gate is scoped: an ordinary TLS server may still bind anywhere.
+        kwargs = self.run_with_ws("--host", "0.0.0.0")
+
+        self.assertFalse(kwargs["require_loopback"])
+
     def test_faults_are_disabled_by_default(self):
         router = self.run_main()
 

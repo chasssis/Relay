@@ -16,7 +16,7 @@ from queue import Empty, Queue
 import threading
 
 from relay.auth import Authenticator, JsonAuditLog, PasswordStore
-from relay.faults import NoFaultInjector, OneShotDeliveryFailure
+from relay.faults import OneShotDeliveryFailure
 from relay.heartbeat import (
     DEFAULT_INTERVAL,
     DEFAULT_PONG_DEADLINE,
@@ -298,7 +298,14 @@ def main() -> None:
                 router=router,
                 ssl_context=ssl_context,
                 origins=origins,
-                require_loopback=args.insecure and not insecure_remote_ok,
+                # Faults force this too: requirement 3 says EVERY relay bind
+                # must be loopback, and serve_ws binds before arm_faults runs,
+                # so without this the WS listener is the unguarded half of the
+                # TOCTOU arm_faults exists to close.
+                require_loopback=(
+                    (args.insecure and not insecure_remote_ok)
+                    or faults_requested
+                ),
             )
         except Exception as exc:
             parser.error(f"WebSocket listener failed to start: {exc}")
