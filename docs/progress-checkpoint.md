@@ -2,8 +2,137 @@
 
 ## Phase just completed
 
-**Phase 6 — Terminal control-character sanitization.** (Phases 4, 4a and 5 are
-recorded below.)
+**Phase 7 — Read-only live observability dashboard.** (Phases 4, 4a, 5 and 6
+are recorded below.)
+
+### Files added/modified in Phase 7
+
+New `relay/observability.py`, `web/observe.{html,js,css}`,
+`tests/test_observability.py`; hooks in `relay/router.py`, `relay/tcp.py`,
+`relay/ws.py`, `relay/heartbeat.py`, `relay/registry.py`; `server.py`,
+`tests/test_server.py`, `README.md`, `docs/security.md`.
+
+Disabled by default. `--observe-port` starts a loopback-only, GET-only
+HTTP/SSE listener serving a JSON snapshot, a live event stream, and the three
+dashboard assets.
+
+### The two invariants, and why they are the design
+
+Both come from bugs earlier phases already paid for:
+
+1. **The publish path performs no I/O and never waits.** It sanitizes into a
+   dict, appends to a bounded deque (200), bumps counters, and signals a
+   condition. Auth, the router, the transports and the heartbeat all call it on
+   latency-sensitive paths. A `NoIOAllowed` guard patches
+   `open`/`send`/`sendall`/`recv`/`connect`/`sleep` and asserts publish touches
+   none of them; adding one `open()` to `publish()` fails it.
+2. **Event fields are a hard allowlist**, with a second `FORBIDDEN_FIELDS`
+   latch. Passwords, bodies, `reply_to`, raw AUTH and raw payloads are
+   structurally excluded rather than filtered case by case; detail is truncated.
+
+### Why `last_written_sequence` is read without a lock
+
+The dashboard's "last outbound sequence" column has an obvious source —
+`ClientSession.last_outbound_sequence` — and taking it would have been a bug.
+That property acquires `_wire_lock`, which is held for the duration of a
+physical write, so rendering a status column could have blocked behind a
+stalled socket: Phase 4a's defect, in the one subsystem specifically designed
+not to have it. `last_written_sequence` is therefore a plain int, deliberately
+unsynchronized, monotonic, written inside the wire lock immediately after a
+successful send, and stale by at most one in-flight write. That is an
+acceptable error for a status display and for nothing else. The reasoning is
+recorded at the field itself, because the next reader will otherwise "fix" an
+unlocked read on a field the wire lock also touches.
+
+### Exactly-once connection events
+
+`session_closed()` returns whether it actually removed a summary, and the
+`connection.disconnected` event is published only when it did. This makes the
+event exactly-once despite `disconnect()` being idempotent, and covers
+connections that end before authenticating — which previously produced
+`accepted` with no matching close, leaving churn counters permanently
+asymmetric.
+
+### Test results
+
+```
+python certs/make_certs.py      -> wrote certs/dev.key and certs/dev.crt
+python selftest.py              -> Ran 325 tests, OK
+python -m unittest discover -s tests -v
+                                -> Ran 325 tests, OK
+```
+
+Up from 277.
+
+### Review, and what it found
+
+The review verified redaction end to end — a real TCP server, real scrypt
+credentials, real DM bodies, grepping the full snapshot *and* the raw SSE byte
+stream for six secrets: zero leaks. It measured publish latency with five
+stalled viewers attached (p99 4.7 µs, indistinguishable from baseline) and
+runtime-verified lock discipline across 160 events with owner-tracking locks.
+It returned INCOMPLETE on five defects, all valid, all fixed:
+
+1. `last_sequence` was a **dead column** — published, given a header, rendered,
+   never populated.
+2. **The router→hub hooks had no integration coverage at all.** Every assertion
+   drove the hub directly with hand-written arguments, so nothing proved the
+   server produced any event, and the realistic leak vector — a caller passing
+   a body into an allowlisted field such as `detail=` — was untested.
+3. Transport-generated protocol errors bypassed `Router.handle()`, so the most
+   common protocol failure was invisible.
+4. Unauthenticated disconnects emitted no close event.
+5. `test_session_summaries_only_carry_allowlisted_fields` could not fail on any
+   single defect: the session path has two guards and deleting either alone
+   left the suite green.
+
+### A correction worth recording
+
+The review said my allowlist mutation failed 3 assertions, not the 5 I
+reported. Both numbers are right for different mutations — mine removed both
+latches — but its underlying point is sharper than the arithmetic and I
+confirmed it: mutating `EVENT_FIELDS` **alone** fails only the *static* test,
+because `FORBIDDEN_FIELDS` independently catches those names. Two latches that
+each mask the other's absence are one latch with extra ceremony until they are
+isolated. Each now has a test that fails on its own.
+
+### The pattern across three phases
+
+The suite has repeatedly been strong at units and blind at seams:
+
+- Phase 5: the browser and terminal reconnect **constants** matched while the
+  reset **semantics** diverged.
+- Phase 6: the sanitizer was proven correct while only 9 of 29 call sites were
+  protected against regression.
+- Phase 7: the hub was proven while the wiring that feeds it was not, which is
+  the direct cause of the dead column.
+
+Same shape three times. Unit coverage does not imply seam coverage, and the
+seam is where these defects live.
+
+### Phase 7 cleanup (after the review)
+
+- **DNS rebinding — reclassified from residual risk to defect and fixed.**
+  Binding loopback does not keep the dashboard local: a page on an attacker
+  hostname resolving to `127.0.0.1` reaches the listener, and the browser then
+  treats it as *same-origin*, so the absent CORS header blocks nothing. The
+  `Host` header is now checked against loopback before dispatch, covering the
+  event stream and assets as well as the snapshot. The check is port-agnostic
+  on purpose: pinning the bound port would 403 the documented
+  `ssh -L 9999:127.0.0.1:12002` workflow, i.e. fail the exact use case it
+  protects. Eight assertions confirmed red before the guard existed.
+- **`.gitattributes` pins line-ending normalization.** Repo blobs were already
+  LF and no commit had landed a reformat, but that depended on this checkout's
+  `core.autocrlf=true`. Pinning it in-repo means a differently configured
+  machine cannot land a repo-wide reformat that would destroy blame across all
+  of v3, right before a report citing commit hashes as evidence. Verified
+  no-op: `git add --renormalize .` staged no content change.
+
+---
+
+## Phase 6 — Terminal control-character sanitization
+
+(Phases 4, 4a and 5 are recorded below.)
 
 ### Files modified in Phase 6
 
@@ -404,7 +533,38 @@ harness rather than kernel buffer manipulation.
 
 ## Next phase
 
-**Phase 7 — Read-only live observability dashboard** (new
-`relay/observability.py`, `server.py`, hooks in auth/router/transports/
-heartbeat, new `web/observe.{html,js,css}`, new `tests/test_observability.py`,
-`tests/test_server.py`).
+**Phase 8 — Safe insecure mode** (`server.py`, `client.py`, `web/chat.js`,
+`tools/measure_latency.py`, `tests/test_server.py`, client/tool tests,
+`README.md`).
+
+Carried into Phase 8 from reading the tree:
+
+- **One loopback helper, one home.** `relay/observability.py` already defines
+  `is_loopback()`, but as a *string* check. Phase 8 needs a *resolved-address*
+  check. Writing a second helper in `server.py` with different semantics would
+  leave two definitions of "loopback" in the tree — the client-divergence class
+  that already bit the reconnect reset policy and composing-while-offline.
+  Generalize the existing one and migrate observability onto it.
+- Use `is_unspecified` for wildcards rather than a string tuple: the current
+  `("", "0.0.0.0", "::")` list misses `::0` and the fully expanded form.
+- Require **all** `getaddrinfo` results to be loopback, not any. A dual-stack
+  box returns both `127.0.0.1` and `::1` for localhost, and a hostname
+  resolving to both a loopback and a routable address must be rejected.
+- Unmap IPv4-mapped IPv6 explicitly via `.ipv4_mapped` rather than trusting
+  `.is_loopback` on `::ffff:127.0.0.1`; that handling has changed across CPython
+  versions and CI runs a 3.10/3.12/3.13 matrix.
+- Check the address actually **bound** (`sock.getsockname()` after bind), not
+  only the string the user typed: DNS can move between check and bind, and the
+  post-bind address is the honest value for the insecure-mode startup event.
+- `web/chat.js` has **no `ws://` gate at all** today — line 68 only sets a
+  `wss://` default — so Phase 8 item 5 is greenfield there. The only test layer
+  that reaches it is `tests/test_web_static.py`, which is source-grep. **A
+  source-grep test for a security gate proves a string exists, not that the
+  gate rejects anything** — the vacuous-test class caught three times already.
+  Book the behavioural proof for the Playwright e2e in Phase 10 and do not
+  let the grep sit in the count as if it were coverage.
+- **Sequencing seam:** Phase 8 item 3 requires the dangerous remote-insecure
+  override to be incompatible with fault injection, but `relay/faults.py` does
+  not exist until Phase 9. Do not fake this with a placeholder flag. Implement
+  the exclusion in Phase 9 where both flags exist; it is recorded here so it is
+  not silently dropped in the gap.

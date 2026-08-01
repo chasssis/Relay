@@ -51,9 +51,17 @@ class ClientSession:
 
         self._next_outbound_sequence = 1
         self._wire_lock = threading.Lock()
-        # Plain int, published for observability only. Read without the wire
-        # lock on purpose: a reader must never wait behind a stalled write just
-        # to render a dashboard column.
+        # Observability only. DELIBERATELY UNSYNCHRONIZED: read without the
+        # wire lock, on purpose. Do not "fix" this by taking _wire_lock — the
+        # lock is held for the duration of a physical write, so a locked read
+        # would make a dashboard column wait behind a stalled socket, which is
+        # exactly the class of bug the write deadline exists to prevent.
+        #
+        # Safe because the value is a plain int (CPython reads it atomically),
+        # only ever increases, and is written inside the wire lock immediately
+        # after a successful send. A concurrent reader therefore sees a value
+        # that is correct or stale by at most one in-flight write, which is an
+        # acceptable error for a status display and never for anything else.
         self.last_written_sequence = 0
 
     @property

@@ -41,7 +41,7 @@ in memory. Therefore, the server host and its private key are trusted.
 | Abrupt network failure | EOF/error cleanup, idempotent disconnect, roster update, application heartbeat (`PING`/`PONG`) | A half-open path is detected within one heartbeat interval plus the PONG deadline (15s + 10s by default, configurable with `--heartbeat-interval` and `--heartbeat-timeout`), not instantly. |
 | TLS private-key theft | Key is ignored by Git and remains on server | The development key is unencrypted on disk. Host compromise exposes it. |
 | Audit disclosure/tampering | Audit records omit passwords and message bodies | Logs contain usernames, peer addresses, and timestamps and need filesystem protection. |
-| Observability disclosure | Dashboard is disabled by default, loopback-only with no remote-bind option, GET-only, and publishes an allowlisted set of fields that structurally excludes passwords and bodies | Anyone with loopback access or an SSH forward sees identities, connection ids, and counters. The listener does not validate the `Host` header, so a DNS-rebinding page could read the same metadata. |
+| Observability disclosure | Dashboard is disabled by default, loopback-only with no remote-bind option, GET-only, `Host`-header checked against loopback before dispatch, and publishes an allowlisted set of fields that structurally excludes passwords and bodies | Anyone with loopback access or an SSH forward sees identities, connection ids, and counters. |
 | Server compromise | Small dependency set, strict input handling, no persistent messages | Server compromise defeats transport confidentiality because the server is trusted. |
 
 ## Terminal control-sequence injection
@@ -152,9 +152,18 @@ never waits, so a slow or stalled dashboard viewer cannot delay authentication
 or message routing — only its own stream falls behind. `Last-Event-ID` resumes
 a dropped stream without a gap.
 
-**Residual risk.** The listener does not validate the `Host` header, so a
-DNS-rebinding page in a browser on the same host could read the snapshot. That
-exposes identities, connection ids, and counters — never bodies or passwords.
+**DNS rebinding.** Binding to loopback is not on its own sufficient. A page
+served from an attacker-controlled hostname whose DNS record resolves to
+`127.0.0.1` reaches this listener from the victim's own browser, and the browser
+then treats the request as **same-origin** — so the deliberately absent CORS
+header blocks nothing, because nothing is cross-origin. Every request is
+therefore checked against the `Host` header before dispatch, covering the event
+stream and the assets as well as the snapshot; a non-loopback `Host` gets 403.
+
+The check is port-agnostic by design. The documented remote workflow is an SSH
+local-forward such as `-L 9999:127.0.0.1:12002`, after which the browser sends
+`Host: 127.0.0.1:9999`. Pinning the bound port would refuse exactly the
+legitimate user the guard protects.
 
 
 ## Bounded write deadline

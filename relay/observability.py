@@ -98,6 +98,37 @@ def is_loopback(host: str) -> bool:
         return host == "localhost"
 
 
+def host_header_is_loopback(header: str | None) -> bool:
+    """Accept only loopback values of the HTTP ``Host`` header, ignoring port.
+
+    Binding to loopback does not by itself keep the dashboard local. A DNS
+    rebinding page served from an attacker hostname that resolves to 127.0.0.1
+    reaches this listener, and the browser then treats the request as
+    *same-origin* — so the deliberately absent CORS header blocks nothing,
+    because nothing is cross-origin. Checking the Host header is what actually
+    holds the boundary.
+
+    The comparison is port-agnostic on purpose. The documented remote workflow
+    is an SSH local-forward such as ``-L 9999:127.0.0.1:12002``, after which the
+    browser sends ``Host: 127.0.0.1:9999``. Pinning the bound port would refuse
+    exactly the legitimate user this guard exists to protect.
+    """
+    host = (header or "").strip()
+    if not host:
+        return False
+    if host.startswith("["):
+        # Bracketed IPv6 literal, optionally followed by :port.
+        end = host.find("]")
+        if end == -1:
+            return False
+        host = host[1:end]
+    elif host.count(":") == 1:
+        # Exactly one colon means host:port; a bare IPv6 literal has several
+        # and is not legal in a Host header unbracketed.
+        host = host.split(":", 1)[0]
+    return is_loopback(host)
+
+
 class ObservabilityHub:
     """Bounded, sanitized, non-blocking event and counter store."""
 
@@ -272,6 +303,13 @@ class _Handler(BaseHTTPRequestHandler):
     # Read-only by construction: only GET is implemented, so BaseHTTPRequest-
     # Handler answers every other verb with 501. No mutation, no fault arming.
     def do_GET(self) -> None:
+        # Checked before dispatch so every route is covered — the live event
+        # stream and the assets, not just the snapshot.
+        if not host_header_is_loopback(self.headers.get("Host")):
+            self._send_bytes(
+                403, b"forbidden host", "text/plain; charset=utf-8"
+            )
+            return
         path = self.path.split("?", 1)[0]
         if path == "/api/snapshot":
             self._send_json(self.server.hub.snapshot())

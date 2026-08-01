@@ -561,6 +561,61 @@ class TestHttpSurface(ServerTestCase):
             self.assertNotIn(forbidden, body)
 
 
+class TestHostHeaderGuard(ServerTestCase):
+    """Binding loopback is not enough: DNS rebinding defeats it.
+
+    An attacker page on a hostname that resolves to 127.0.0.1 reaches the
+    dashboard, and the browser then believes the request is *same-origin*, so
+    the deliberately absent CORS header blocks nothing. The Host header is what
+    actually holds the loopback boundary.
+    """
+
+    def request(self, path, host):
+        request = urllib.request.Request(self.base + path)
+        request.add_header("Host", host)
+        return urllib.request.urlopen(request, timeout=5)
+
+    def test_rebinding_hostnames_are_refused(self):
+        for host in ("evil.example", f"evil.example:{self.server.port}",
+                     "attacker.test:80", "relay.internal"):
+            with self.subTest(host=host):
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    self.request("/api/snapshot", host)
+                self.assertEqual(raised.exception.code, 403)
+
+    def test_the_guard_covers_the_event_stream_too(self):
+        # /api/events is the long-lived endpoint; guarding only the snapshot
+        # would leave the live feed readable after a rebind.
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            self.request("/api/events", "evil.example")
+
+        self.assertEqual(raised.exception.code, 403)
+
+    def test_the_guard_covers_the_dashboard_assets(self):
+        for path in ("/", "/observe.js", "/observe.css"):
+            with self.subTest(path=path):
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    self.request(path, "evil.example")
+                self.assertEqual(raised.exception.code, 403)
+
+    def test_loopback_hosts_are_accepted(self):
+        for host in (f"127.0.0.1:{self.server.port}",
+                     f"localhost:{self.server.port}",
+                     "127.0.0.1", "localhost", "[::1]", "127.0.0.53:1234"):
+            with self.subTest(host=host):
+                self.assertEqual(
+                    self.request("/api/snapshot", host).status, 200
+                )
+
+    def test_a_forwarded_port_is_still_accepted(self):
+        # The documented remote workflow is `ssh -L 9999:127.0.0.1:12002`,
+        # after which the browser sends `Host: 127.0.0.1:9999`. Pinning the
+        # bound port here would 403 exactly the user this guard protects.
+        response = self.request("/api/snapshot", "127.0.0.1:9999")
+
+        self.assertEqual(response.status, 200)
+
+
 class TestEventStream(ServerTestCase):
     def read_frames(self, response, count, timeout=5):
         frames = []
