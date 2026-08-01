@@ -1,0 +1,235 @@
+# Relay Two-Host Demonstration Runbook
+
+This runbook backs the two rubric categories that cannot be earned on one
+machine: **Multi-Host Communication (20 points)** — the assignment states
+"everything running locally on one machine" is not acceptable — and the live
+half of **Final Demonstration (15 points)**. Every command below is exact;
+replace `<A-IP>` with Host A's LAN address (e.g. `192.168.1.50`) and nothing
+else. Do not mark a step done unless it was observed on the final equipment.
+
+The loopback failure-evidence run (`docs/failure-injection.md`) is the other
+half of the demonstration story: deterministic, captured, hash-recorded. This
+runbook is the live, multi-host half. They are deliberately different
+topologies — the injector *refuses* to arm on the LAN bind, and showing that
+refusal is part of the security demonstration (step 6).
+
+## Topology
+
+```text
+        Host A (server + web origin)              Host B (participants)
+  +----------------------------------+      +-----------------------------+
+  | server.py                        |      | client.py  (TLS/TCP :12000) |
+  |   TLS/TCP        <A-IP>:12000 <--+------+                             |
+  |   WSS            <A-IP>:12001 <--+------+ Chrome     (WSS :12001,     |
+  |   dashboard  127.0.0.1:12002     |      |   page from http://<A-IP>:  |
+  |     (loopback ONLY, by design)   |      |   8080)                     |
+  | python -m http.server :8080      |      +-----------------------------+
+  | client.py (third participant,    |
+  |   connects to <A-IP>:12000)      |      certs/dev.crt (cert ONLY) is
+  +----------------------------------+      copied A -> B; dev.key never
+                                            leaves Host A.
+```
+
+Three simultaneous participants (assignment requirement 2): a terminal
+client on Host B, a browser on Host B, and a terminal client on Host A —
+all authenticating to the one server over TLS/WSS. No `--insecure` flag
+appears anywhere in this runbook.
+
+## Preflight — Host A
+
+1. **Clean tree, recorded commit.** `git status --short` must be empty;
+   record `git rev-parse HEAD` in the evidence manifest.
+2. **Generate the SAN certificate for the LAN address.** The `--ip` flag
+   *appends* to the default, so one flag yields both loopback and LAN SANs
+   (verified behaviour, pinned by `tests/test_make_certs.py`):
+
+   ```console
+   python certs/make_certs.py --ip <A-IP>
+   # wrote certs/dev.key and certs/dev.crt with SANs:
+   #   DNS:localhost,IP:127.0.0.1,IP:<A-IP>
+   ```
+
+   Record the fingerprint and expiry; you will compare this value on Host B:
+
+   ```console
+   python -c "import hashlib,ssl;print(hashlib.sha256(ssl.PEM_cert_to_DER_cert(open('certs/dev.crt').read())).hexdigest())"
+   ```
+3. **Provision three demonstration accounts** (non-personal names, fresh
+   passwords that appear in no document):
+
+   ```console
+   python tools/manage_users.py --file config/users.json add alice
+   python tools/manage_users.py --file config/users.json add bob
+   python tools/manage_users.py --file config/users.json add carol
+   ```
+4. **Open the firewall for the demo only.** Windows will prompt on first
+   listen; alternatively pre-create inbound rules for TCP 12000, 12001, 8080
+   and delete them afterwards (see "After the demo").
+5. **Run the suite, captured.** `python selftest.py > selftest-demo.log 2>&1`
+   — the summary line must read `N run, 0 skipped, 0 failed, 0 errors`.
+   Record the totals in the manifest.
+6. **Start the server with the browser origin allowlisted.** The default
+   Origin allowlist covers only localhost; a page served from
+   `http://<A-IP>:8080` needs its origin passed explicitly:
+
+   ```console
+   python server.py --host <A-IP> --ws-origin http://<A-IP>:8080
+   python -m http.server 8080 -d web        # second terminal
+   ```
+
+   Note what is deliberately absent: `--observe-port` may be added, but the
+   dashboard **always binds 127.0.0.1** regardless of `--host` — there is no
+   flag that can expose it remotely. View it on Host A's own browser at
+   `http://127.0.0.1:12002`, or from Host B via
+   `ssh -N -L 12002:127.0.0.1:12002 <user>@<A-IP>` if an SSH server is
+   available. The refusal is demonstrable: the listener rejects any
+   non-loopback bind by construction (`relay/observability.py`).
+
+## Preflight — Host B
+
+1. Clone the repository (same commit) and `python -m pip install -r
+   requirements.txt`.
+2. **Copy `certs/dev.crt` from Host A — the certificate only, never
+   `dev.key`.** Verify the copy byte-for-byte with the same fingerprint
+   command as Host A step 2; the two hex strings must be identical. This is
+   the trusted-channel fingerprint verification `docs/security.md` requires.
+3. **Terminal client trust needs nothing further** — `client.py` pins the
+   copied certificate via `--cafile` and verifies the hostname against the
+   SAN.
+4. **Browser trust for WSS:** Chrome/Edge will not show a click-through for
+   a failed WebSocket handshake, so import the certificate into the user
+   trust store for the demo:
+
+   ```console
+   certutil -addstore -user Root certs\dev.crt
+   ```
+
+   (Remove it after the demo — see "After the demo". Fallback if you cannot
+   import: browse to `https://<A-IP>:12001` once, compare the interstitial's
+   fingerprint to the recorded value, and accept; then reload the chat
+   page.)
+
+## The demonstration, in rubric order
+
+Each step names the assignment demonstration-checklist item it satisfies.
+
+1. **Architecture + protocol** *(checklist: architecture diagram, protocol
+   specification).* Show `docs/architecture.md` (deployment diagram, router
+   internals) and `docs/protocol-spec.md` — the directional message catalog
+   and the full auth → DM → `DM_OUTCOME/ACCEPTED → DELIVERED` →
+   `ACK_READ` → `DM_OUTCOME/READ` sequence flow (the "Normal authenticated
+   message flow" diagram). Mention v3's server envelope: every server
+   message carries `server_time`/`server_seq`, and clients hard-reject
+   sequence gaps.
+
+2. **Multi-host, multiple participants, authentication** *(checklist:
+   communication between different hosts; multiple users; authentication
+   mechanism).*
+   - Host B terminal: `python client.py --host <A-IP> --username bob`
+     — enter a **wrong password first**: the response is the generic
+     `AUTH_FAILED` (no username/password oracle), then authenticate
+     properly.
+   - Host B browser: open `http://<A-IP>:8080`, server field
+     `wss://<A-IP>:12001`, join as carol.
+   - Host A terminal: `python client.py --host <A-IP> --username alice`.
+   - Show the same three-entry roster on all three participants across both
+     hosts, each with a connection-scoped `name#NNNN` identity.
+
+3. **Normal operation** *(checklist: expected functionality; security
+   mechanism — TLS/WSS in use).* Cross-host DM terminal→browser and
+   browser→terminal; show the sender's visible outcome labels progress
+   `accepted → ✓ delivered → ✓✓ read` for one message id; reply to a
+   message and show the quoted context; confirm the third participant did
+   not receive the directed DM. Point at the browser's padlock/`wss://`
+   URL and the terminal's certificate verification as the confidentiality
+   evidence.
+
+4. **Invalid input** *(checklist: failure handling half 1).* From the
+   terminal, send `.msg no-such-id#0000 hello` — a correlated
+   `DM_OUTCOME/FAILED (UNKNOWN_RECIPIENT)` comes back, nothing crashes, and
+   the other participants keep chatting.
+
+5. **Failure scenario + reliability** *(checklist: reliability mechanism;
+   failure handling half 2).* This is the live variant of the captured
+   loopback evidence:
+   - Abruptly kill Host B's terminal client (close the window / Task
+     Manager). Within one heartbeat interval plus the PONG deadline
+     (15 s + 10 s by default) the server evicts the session and every
+     remaining roster updates. Narrate the mechanism: application-level
+     PING/PONG, because a half-open TCP connection can look healthy for
+     minutes.
+   - Disconnect Host B's network (pull the cable / toggle Wi-Fi) with the
+     browser online. The browser shows `reconnecting in Ns (attempt X/8)`
+     with bounded backoff; reconnect the network and it reauthenticates
+     under a NEW `name#NNNN`. If a DM was in flight it shows `? unknown`
+     with a retry control — retry sends it under a new message id, never
+     silently. State the honest bound: detection is within
+     interval+deadline, not instant.
+
+6. **Security properties worth thirty seconds each** *(checklist: security
+   mechanism).*
+   - Fault injection **refuses the LAN bind** — run on Host A and read the
+     error aloud:
+
+     ```console
+     python server.py --host <A-IP> --enable-local-fault-injection --fail-delivery-on 2
+     # server.py: error: fault injection requires a loopback relay bind, not <A-IP> -> <A-IP>
+     ```
+
+     The deterministic failure demo in `docs/failure-injection.md` exists
+     because this gate confines the injector to loopback.
+   - The dashboard on Host A shows live traffic with **no message bodies
+     and no passwords** — the field allowlist is structural, and
+     `logs/security.jsonl` shows the same for the audit trail.
+   - Optional, time permitting: a Wireshark capture on
+     `tcp.port == 12000 || tcp.port == 12001` showing TLS handshakes and
+     that a distinctive message body is absent from packet bytes.
+
+7. **Testing results** *(checklist: testing results).* Show the captured
+   `selftest-demo.log` summary (`N run, 0 skipped, 0 failed, 0 errors`),
+   the CI matrix (3 Linux Pythons + Windows + browser E2E, all zero-skip),
+   and the performance evidence
+   (`docs/evidence/latency-loopback-tls.md`: median 0.175 ms loopback TLS,
+   the controlled floor).
+
+## Assignment checklist mapping
+
+| Assignment demonstration checklist | Runbook step |
+|---|---|
+| Communication between different hosts | 2 |
+| Multiple users, clients, or devices | 2 (three participants, two hosts) |
+| Authentication mechanism | 2 (wrong password first, then success) |
+| Security mechanism | 3 (TLS/WSS) and 6 (gates, redaction) |
+| Reliability mechanism | 5 (heartbeat eviction, bounded reconnect, explicit retry) |
+| Failure handling | 4 (invalid input) and 5 (abrupt loss) |
+| Testing results | 7 |
+| Architecture diagram | 1 |
+| Protocol specification | 1 |
+
+## After the demo
+
+- Remove the browser trust-store entry on Host B:
+  `certutil -delstore -user Root <cert-serial-or-CN>` (CN is the last
+  `--dns` value, `localhost`).
+- Delete the temporary firewall rules on Host A.
+- Regenerate a loopback-only certificate on Host A if the LAN-SAN one
+  should not linger: `python certs/make_certs.py`.
+- The demo accounts live only in `config/users.json` (git-ignored); remove
+  them with `python tools/manage_users.py remove <name>` if the file is
+  kept.
+
+## Rehearsal record
+
+| Item | Value |
+|---|---|
+| Rehearsed on final equipment | `⟨capture: date, host names/OS/addresses, Python versions⟩` |
+| Commit | `⟨capture⟩` |
+| Certificate fingerprint verified identical on both hosts | `⟨capture⟩` |
+| Cross-host DM round trip observed | `⟨capture: msg id, outcome chain⟩` |
+| Heartbeat eviction observed | `⟨capture: kill time → roster update time⟩` |
+| Browser reconnect across network drop observed | `⟨capture: attempt count, old id → new id⟩` |
+| Injector refusal on LAN bind observed | `⟨capture: exact error line⟩` |
+
+This table is deliberately a form, like the failure-evidence template: the
+two-host rehearsal is the one topology with zero automated coverage, so its
+observations are recorded rather than assumed.

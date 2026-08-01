@@ -1,10 +1,56 @@
 # Relay v3 — Progress Checkpoint
 
-## Phase in progress
+## Phase 11 — Demonstration and assignment alignment
 
-**Phase 10 — Automated testing, CI, and documentation expansion.** The
-implementation work below is done; the manual evidence run and the report
-remain. (Phase 9 and earlier are recorded below.)
+The work backing the assignment's Multi-Host Communication category (20
+points — explicitly not satisfiable on one machine) and the live half of the
+Final Demonstration (15 points; the captured loopback failure run is the
+other half).
+
+**`docs/demo-runbook.md`** is the deliverable: exact two-host commands with
+a single `<A-IP>` placeholder, three simultaneous participants across both
+hosts, preflight for each host, a demonstration order mapped step-by-step
+to the assignment's demonstration checklist (the mapping table makes the
+coverage checkable rather than claimed), post-demo hygiene (trust-store
+removal, firewall rules, cert regeneration), and a rehearsal-record form —
+deliberately a fill-in form like the failure-evidence template, because the
+two-host topology is the one with zero automated coverage.
+
+Claims in the runbook were verified against the real commands, not recalled:
+
+- `make_certs.py --ip <A-IP>` appends to the argparse default, so one flag
+  yields `DNS:localhost,IP:127.0.0.1,IP:<A-IP>` — run and confirmed
+  verbatim (the multi-host SAN helper was already pinned by
+  `tests/test_make_certs.py`); the evidence-run certificate was backed up
+  and restored around the check, fingerprint intact.
+- The injector's LAN refusal was run and its exact error line quoted:
+  `fault injection requires a loopback relay bind, not <A-IP> -> <A-IP>` —
+  the first drafted line had the wrong format and was corrected to what the
+  command actually prints.
+- The `--ws-origin http://<A-IP>:8080` requirement comes from the default
+  allowlist covering only localhost origins (server.py).
+- Browser WSS trust is documented as a trust-store import with removal
+  afterwards; the `https://<A-IP>:12001` interstitial visit is the
+  fallback. This is the one runbook mechanism not verifiable on a single
+  machine — it is framed as guidance, and the rehearsal form records what
+  actually worked.
+
+**Sequence-diagram confirmation (directive sub-item): done.**
+`docs/protocol-spec.md` "Normal authenticated message flow" carries one
+complete auth → `AUTH_SUCCESS`/`CLIENT_LIST` → `DM` →
+`DM_OUTCOME/ACCEPTED` → delivery → `DM_OUTCOME/DELIVERED` → `ACK_READ` →
+`DM_OUTCOME/READ` → `EXIT` flow between two clients and the server. The
+assignment's sequence-diagram requirement is satisfied by that section.
+
+Remaining for the operator: the two-host rehearsal on real hardware (fill
+the rehearsal-record form) and the terminal photograph, then the README
+testing section and the final report.
+
+## Phase 10 — Automated testing, CI, documentation, and evidence
+
+Complete, including the recorded failure-evidence run; the corrected
+close-out list at the end of this section tracks what remains project-wide.
+(Phase 9 and earlier are recorded below.)
 
 ### Phase 10 groundwork (first commit)
 
@@ -204,13 +250,16 @@ sequence of ~21 selftest runs on 2026-08-01, exactly one run reported
 captured, so the erroring test cannot be named; the surrounding runs and 18
 consecutive captured runs afterwards (including 14 in a hunting loop) were
 all clean, and the error has not reproduced. It occurred in the first run
-after the evidence-run rehearsal had started and killed server subprocesses
-on the default ports, which is a plausible but unproven environmental
-explanation. Two consequences: totals-bearing runs now always capture their
-output (an uncaptured red run is unactionable, which is its own defect
-class), and this stays recorded here until it is either reproduced and named
-or the report states it exactly this way. The evidence run proceeded on the
-strength of the 18-clean captured record.
+after the evidence-run rehearsal, which suggested an environmental
+explanation — but the advisor's check eliminated the obvious candidate (no
+test reads the real `config/users.json` or `logs/` paths the rehearsal had
+touched), so the honest status is **unexplained**, not
+plausibly-environmental. Two consequences: totals-bearing runs now always
+capture their output (an uncaptured red run is unactionable, which is its
+own defect class), and this stays recorded here until it is either
+reproduced and named or the report states it exactly this way. The evidence
+run proceeded on the strength of the 18-clean captured record; further
+hunting was judged to have hit diminishing returns.
 
 ### The evidence run — executed
 
@@ -228,11 +277,37 @@ sweep with positive controls. The transcript demonstrates `_print_safe()`'s
 cp1252 fallback in situ: receipt ticks render as `[+]`/`[++]` in the
 redirected capture.
 
-### Remaining in Phase 10
+### A process defect, recorded for Lessons Learned
 
-`docs/evidence/failure-terminal.png` (the plan wants a manually photographed
-terminal window; the authoritative `.txt` transcript exists), the README
-testing-section update deferred by review pass 3, and the final report.
+After the evidence run, the building agent's close-out list read "photo,
+README, report" — and silently omitted Phase 11 (demonstration and
+assignment alignment: the demo runbook, LAN SAN certificates, `--ws-origin`
+for a second host, the two-host rehearsal), the work backing the
+assignment's multi-host requirement, which explicitly cannot be satisfied on
+one machine. The advisor caught it against the tree (`docs/demo-runbook.md`
+did not exist). The shape matters more than the instance: the dropped item
+was the least mechanical, most physical-world work on the list — hardware,
+human hands, no code — and every drift this project has caught, in agents
+and advisors alike, has been toward work that is comfortable to verify and
+away from work that is not. The discipline that fixed the vacuous tests is
+the same discipline that keeps a checklist honest. This goes in the report's
+Lessons Learned in exactly those terms.
+
+### Remaining to close the project (corrected order)
+
+1. **Phase 11 — demonstration and assignment alignment** (normal phase,
+   normal review): demo runbook with exact two-host commands,
+   demo-checklist mapping, SAN certificates for the LAN IP with a host-B
+   verification procedure, `--ws-origin` documented for a second host, the
+   injector's refusal to arm on a non-loopback bind noted as a demonstrable
+   property, and confirmation that `docs/protocol-spec.md` carries a full
+   auth → DM → outcome → read sequence flow.
+2. The operator's two-host rehearsal on real hardware — the one topology
+   with zero automated coverage — plus the manual terminal photograph
+   (`docs/evidence/failure-terminal.png`).
+3. The README testing section (deferred by Phase 10 review pass 3).
+4. The final report (4–8 pages, eight sections, rubric-weighted), written
+   from this checkpoint.
 
 ---
 
