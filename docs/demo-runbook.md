@@ -156,9 +156,21 @@ Each step names the assignment demonstration-checklist item it satisfies.
    evidence.
 
 4. **Invalid input** *(checklist: failure handling half 1).* From the
-   terminal, send `.msg no-such-id#0000 hello` — a correlated
-   `DM_OUTCOME/FAILED (UNKNOWN_RECIPIENT)` comes back, nothing crashes, and
-   the other participants keep chatting.
+   terminal, send `.msg no-such-id#0000 hello` — the client refuses it
+   **before anything reaches the network**: peer ids are
+   connection-scoped, so an id absent from the current roster may belong
+   to nobody — or to someone else — and sending anyway would be a
+   confidentiality failure. The guard prints
+   `! no-such-id#0000 is not connected now — that id was from an earlier
+   connection and may belong to someone else. Use .list and address a
+   current client.` Nothing crashes and the other participants keep
+   chatting. Narrate the second layer: the server enforces the same rule
+   independently and answers an unknown recipient with a correlated
+   `DM_OUTCOME/FAILED (UNKNOWN_RECIPIENT)` — unreachable from a
+   well-behaved client precisely because of this guard, so it is pinned
+   by the automated suite (`tests/test_router.py`) rather than shown
+   live. Follow with a bare `.msg` to show the usage-error path
+   (`usage: .msg <id> <text>`).
 
 5. **Failure scenario + reliability** *(checklist: reliability mechanism;
    failure handling half 2).* This is the live variant of the captured

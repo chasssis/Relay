@@ -94,6 +94,32 @@ them correctly; the firewall list already includes port 8080 for the
 `<A-IP>:12000`, which is exactly the server's bind, so no
 loopback-vs-LAN-interface subtlety arises.
 
+**Phase 11 review pass 3** (closing pass: consistency confirmation plus
+one fresh-eyes sweep):
+
+- Step 4 promised a live server round trip — `.msg no-such-id#0000` drawing
+  `DM_OUTCOME/FAILED (UNKNOWN_RECIPIENT)` — but the terminal client's
+  Phase 10 roster guard (`_recipient_is_current` in `client.py`) refuses
+  any DM whose recipient id is not in the current roster *before sending*,
+  and the browser only addresses peers by clicking roster entries, so no
+  participant in the demo can put an unknown recipient on the wire. Live,
+  the examiner would have seen the guard's local refusal line while
+  hearing a server-response story. Step 4 now demonstrates the guard
+  itself (exact refusal line quoted, its confidentiality rationale
+  narrated), notes the server enforces the same rule independently with
+  `UNKNOWN_RECIPIENT` pinned by `tests/test_router.py`, and adds the bare
+  `.msg` usage-error as the second invalid input.
+- Confirmed on this pass: heartbeat narration's "15 s + 10 s by default"
+  matches `relay/heartbeat.py` (`DEFAULT_INTERVAL`/`DEFAULT_PONG_DEADLINE`);
+  the `manage_users.py` command forms are valid, including the post-demo
+  `remove` relying on the `--file` default being the same
+  `config/users.json`; the `certutil -delstore` CN note matches
+  `make_certs.py` (`CN = last --dns value`, default `localhost`); the
+  browser outcome labels `accepted → ✓ delivered → ✓✓ read` match
+  `web/chat.js` verbatim; `client.py` defaults (`--port 12000`,
+  `--cafile certs/dev.crt`) match the no-flag commands; the latency figure
+  matches `docs/evidence/latency-loopback-tls.md`.
+
 **Sequence-diagram confirmation (directive sub-item): done.**
 `docs/protocol-spec.md` "Normal authenticated message flow" carries one
 complete auth → `AUTH_SUCCESS`/`CLIENT_LIST` → `DM` →
