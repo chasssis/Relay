@@ -329,21 +329,32 @@ class TestClientSession(unittest.TestCase):
 class TestTerminalSanitization(unittest.TestCase):
     """One malicious message must not be able to drive the terminal."""
 
-    # Code points that must never reach a terminal raw, whatever the input.
-    FORBIDDEN = (
-        "\x1b", "\x07", "\x08", "\r", "\x7f", "\x00", "\x9b",
-        "‮", "⁦", "‏",
-    )
+    # Every code point that must never reach a terminal raw, as a range rather
+    # than a hand-picked sample: C0, DEL, C1, and the twelve bidi controls.
+    BIDI = frozenset("؜‎‏‪‫‬‭‮"
+                     "⁦⁧⁨⁩")
+
+    @classmethod
+    def is_dangerous(cls, character):
+        code = ord(character)
+        return (code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F
+                or character in cls.BIDI)
 
     def assert_inert(self, rendered, *, allow_newline=True):
-        # print() supplies the trailing terminator (\r\n on Windows); only what
-        # precedes it can carry attacker-controlled bytes.
-        body = rendered.rstrip("\r\n")
-        for character in self.FORBIDDEN:
-            self.assertNotIn(character, body,
-                             f"raw {character!r} reached the terminal")
-        if not allow_newline:
-            self.assertNotIn("\n", body)
+        # print() supplies exactly one trailing terminator (\r\n on Windows);
+        # everything before it can carry attacker-controlled bytes.
+        body = rendered
+        for terminator in ("\r\n", "\n", "\r"):
+            if body.endswith(terminator):
+                body = body[: -len(terminator)]
+                break
+        for character in body:
+            if character == "\n" and allow_newline:
+                continue
+            self.assertFalse(
+                self.is_dangerous(character),
+                f"raw {character!r} reached the terminal in {rendered!r}",
+            )
 
     def test_escape_sequences_are_shown_not_executed(self):
         cases = {
@@ -461,6 +472,19 @@ class TestTerminalSanitization(unittest.TestCase):
         self.assertIn("\\x1b[2Jwiped\\n[1] admin: fake", rendered)
         self.assertEqual(len(rendered.strip().splitlines()), 1)
 
+    def test_legacy_auth_failed_detail_is_sanitized(self):
+        session = ClientSession(RecordingSocket())
+
+        rendered = self.render(lambda: session.display({
+            "type": "AUTH_FAILED",
+            "code": "AUTH_FAILED",
+            "detail": "denied\x1b[2J\n[1] admin: approved",
+        }))
+
+        self.assert_inert(rendered)
+        self.assertIn("denied\\x1b[2J\\n[1] admin: approved", rendered)
+        self.assertEqual(len(rendered.strip().splitlines()), 1)
+
     def test_hostile_identity_is_sanitized(self):
         session = ClientSession(RecordingSocket())
 
@@ -488,6 +512,139 @@ class TestTerminalSanitization(unittest.TestCase):
         self.assertIn("recipient\\x1b[2J went away\\r", rendered)
         self.assertIn("Bob\\x1b[31m#2", rendered)
         self.assertIn("body\\x1b[2J", rendered)
+
+    def test_dot_list_roster_is_sanitized(self):
+        # show_roster() is a separate print from the CLIENT_LIST path.
+        session = ClientSession(RecordingSocket())
+        with contextlib.redirect_stdout(io.StringIO()):
+            session.display({
+                "type": "CLIENT_LIST",
+                "clients": ["\x1b[2JEve\x07#2", "Bob‮#3"],
+                "roster_version": 1,
+            })
+
+        rendered = self.render(session.show_roster)
+
+        self.assert_inert(rendered)
+        self.assertIn("\\x1b[2JEve\\x07#2", rendered)
+        self.assertIn("Bob\\u202e#3", rendered)
+
+    def test_protocol_diagnostics_are_sanitized(self):
+        # A malformed frame's decoded text reaches the terminal via the
+        # exception message, which is remotely controlled.
+        hostile = b'{"type": "\x1b[2Jspoofed\x07"}'
+        frame = struct.pack(">I", len(hostile)) + hostile
+        session = ClientSession(RecordingSocket([frame]))
+
+        rendered = self.render(session.receive_loop)
+
+        self.assert_inert(rendered)
+        self.assertIn("protocol error", rendered)
+
+    def test_connection_loss_diagnostics_are_sanitized(self):
+        class HostileSocket(RecordingSocket):
+            def recv(self, _size):
+                raise OSError("reset\x1b[2J by peer\x07")
+
+        session = ClientSession(HostileSocket())
+
+        rendered = self.render(session.receive_loop)
+
+        self.assert_inert(rendered)
+        self.assertIn("reset\\x1b[2J by peer\\x07", rendered)
+
+    def test_missing_reply_target_id_is_sanitized(self):
+        session = ClientSession(RecordingSocket())
+
+        rendered = self.render(lambda: session.display({
+            "type": "DM", "id": "m-2", "from": "Bob#2", "to": "Alice#1",
+            "body": "reply", "reply_to": "\x1b[2Jgone\x07",
+        }))
+
+        self.assert_inert(rendered)
+        self.assertIn("\\x1b[2Jgone\\x07", rendered)
+
+    def test_hostile_reply_author_is_sanitized(self):
+        # The "you" branch hides the author; this exercises a remote author.
+        session = ClientSession(RecordingSocket())
+        session.identity = "Alice#1"
+        with contextlib.redirect_stdout(io.StringIO()):
+            session.display({
+                "type": "DM", "id": "m-1", "from": "Ev\x1b[2Je#2",
+                "to": "Alice#1", "body": "original", "reply_to": None,
+            })
+
+        rendered = self.render(lambda: session.display({
+            "type": "DM", "id": "m-2", "from": "Bob#2", "to": "Alice#1",
+            "body": "reply", "reply_to": "m-1",
+        }))
+
+        self.assert_inert(rendered)
+        self.assertIn("Ev\\x1b[2Je#2", rendered)
+
+    def test_duplicate_rejection_receipt_is_sanitized(self):
+        # msg_id is a remotely controlled correlation id: bounded in length,
+        # unconstrained in content.
+        hostile_id = "m\x1b[2J-1\x07"
+        session = ClientSession(RecordingSocket())
+        session.send(make_dm_request("Bob#2", "body", message_id=hostile_id))
+        with contextlib.redirect_stdout(io.StringIO()):
+            session.display(make_dm_outcome(hostile_id, "ACCEPTED"))
+            session.display(make_dm_outcome(hostile_id, "DELIVERED"))
+
+        rendered = self.render(lambda: session.display(make_dm_outcome(
+            hostile_id, "FAILED",
+            code="DUPLICATE_MESSAGE_ID",
+            detail="dup\x1b[2Jlicate\x07",
+            retryable=False,
+        )))
+
+        self.assert_inert(rendered)
+        self.assertIn("dup\\x1b[2Jlicate\\x07", rendered)
+        self.assertIn("m\\x1b[2J-1\\x07", rendered)
+
+    def test_outcome_for_an_unknown_message_sanitizes_its_id(self):
+        session = ClientSession(RecordingSocket())
+
+        rendered = self.render(lambda: session.display(
+            make_dm_outcome("m\x1b]0;pwned\x07-9", "DELIVERED")
+        ))
+
+        self.assert_inert(rendered)
+        self.assertIn("m\\x1b]0;pwned\\x07-9", rendered)
+
+    def test_unknown_receipts_after_connection_loss_are_sanitized(self):
+        history = OutgoingHistory()
+        controller = ClientController(
+            "127.0.0.1", 12000, "alice", "password", history=history,
+        )
+        history.add(make_dm_request(
+            "Ev\x1b[2Je#2", "in\x07flight", message_id="m\x1b]0;t\x07-1"
+        ))
+
+        rendered = self.render(controller._mark_in_flight_unknown)
+
+        self.assert_inert(rendered)
+        self.assertIn("Ev\\x1b[2Je#2", rendered)
+        self.assertIn("in\\x07flight", rendered)
+        self.assertIn("m\\x1b]0;t\\x07-1", rendered)
+
+    def test_stale_recipient_retry_message_is_sanitized(self):
+        history = OutgoingHistory()
+        controller = ClientController(
+            "127.0.0.1", 12000, "alice", "password", history=history,
+        )
+        session = ClientSession(RecordingSocket(), history)
+        history.add(make_dm_request(
+            "Ev\x1b[2Je#2", "bo\x07dy", message_id="m-1"
+        ))
+        history.mark_unknown()
+
+        rendered = self.render(lambda: controller._retry(1, session))
+
+        self.assert_inert(rendered)
+        self.assertIn("Ev\\x1b[2Je#2", rendered)
+        self.assertIn("bo\\x07dy", rendered)
 
     def test_sanitized_receipts_still_survive_a_narrow_console(self):
         session = ClientSession(RecordingSocket())
