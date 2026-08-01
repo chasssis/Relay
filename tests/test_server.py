@@ -21,10 +21,16 @@ class TestServerStartup(unittest.TestCase):
     def run_main(self, *extra_argv):
         captured = {}
 
-        def fake_serve_tcp(host, port, router, ssl_context=None):
+        def fake_serve_tcp(host, port, router, **kwargs):
             captured["router"] = router
+            captured["kwargs"] = kwargs
 
-        argv = ["server.py", "--insecure", "--no-ws", *extra_argv]
+        # Loopback explicitly: --insecure on the default 0.0.0.0 is refused,
+        # which is the point of the Phase 8 gate.
+        argv = [
+            "server.py", "--insecure", "--no-ws", "--host", "127.0.0.1",
+            *extra_argv,
+        ]
         with (
             patch.object(sys, "argv", argv),
             patch.object(server.PasswordStore, "from_file", return_value=object()),
@@ -99,6 +105,108 @@ class TestServerStartup(unittest.TestCase):
         self.assertEqual(events[-1]["name"], "auth_failure")
         self.assertEqual(events[-1]["identity"], "alice")
         self.assertNotIn("password", events[-1])
+
+    def run_raw(self, *argv):
+        """Run main() with no --insecure/--no-ws defaults injected."""
+        captured = {}
+
+        def fake_serve_tcp(host, port, router, **kwargs):
+            captured["router"] = router
+            captured["kwargs"] = kwargs
+
+        with (
+            patch.object(sys, "argv", ["server.py", *argv]),
+            patch.object(server.PasswordStore, "from_file", return_value=object()),
+            patch.object(server, "serve_tcp", side_effect=fake_serve_tcp),
+        ):
+            server.main()
+        return captured
+
+    def expect_error(self, *argv):
+        stderr = io.StringIO()
+        with self.assertRaises(SystemExit) as raised:
+            with contextlib.redirect_stderr(stderr):
+                self.run_raw(*argv)
+        self.assertEqual(raised.exception.code, 2)
+        return stderr.getvalue()
+
+    def test_insecure_on_the_default_wildcard_bind_is_refused(self):
+        # The headline Phase 8 criterion: --insecure must no longer be able to
+        # expose plaintext on the default 0.0.0.0 by accident.
+        message = self.expect_error("--insecure", "--no-ws")
+
+        self.assertIn("refusing plaintext", message)
+        self.assertIn("0.0.0.0", message)
+
+    def test_insecure_on_a_routable_bind_is_refused(self):
+        for host in ("10.0.0.5", "192.168.1.10", "::"):
+            with self.subTest(host=host):
+                message = self.expect_error(
+                    "--insecure", "--no-ws", "--host", host
+                )
+                self.assertIn("refusing plaintext", message)
+
+    def test_insecure_on_loopback_is_allowed(self):
+        for host in ("127.0.0.1", "localhost"):
+            with self.subTest(host=host):
+                captured = self.run_raw(
+                    "--insecure", "--no-ws", "--host", host
+                )
+                self.assertTrue(captured["kwargs"]["require_loopback"])
+
+    def test_the_dangerous_override_permits_a_remote_plaintext_bind(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            captured = self.run_raw(
+                "--insecure", "--no-ws", "--host", "10.0.0.5",
+                "--dangerously-allow-insecure-remote",
+            )
+
+        self.assertIn("INSECURE REMOTE MODE", out.getvalue())
+        self.assertIn("plaintext", out.getvalue())
+        # The post-bind re-check is disabled only by the explicit override.
+        self.assertFalse(captured["kwargs"]["require_loopback"])
+
+    def test_the_dangerous_override_requires_insecure(self):
+        message = self.expect_error(
+            "--no-ws", "--dangerously-allow-insecure-remote",
+        )
+
+        self.assertIn("requires --insecure", message)
+
+    def test_tls_mode_does_not_restrict_the_bind_address(self):
+        # Only plaintext is gated; a TLS listener may bind anywhere.
+        captured = self.run_raw("--no-ws", "--host", "0.0.0.0")
+
+        self.assertFalse(captured["kwargs"]["require_loopback"])
+
+    def test_insecure_mode_publishes_a_secret_free_startup_event(self):
+        with patch.object(server, "ObservabilityServer") as observer:
+            observer.return_value.port = 12002
+            with contextlib.redirect_stdout(io.StringIO()):
+                captured = self.run_raw(
+                    "--insecure", "--no-ws", "--host", "127.0.0.1",
+                    "--observe-port", "12002",
+                )
+
+        events = captured["router"]._observability.snapshot()["events"]
+        insecure = next(e for e in events if e["name"] == "insecure_mode")
+        self.assertEqual(insecure["severity"], "warning")
+        self.assertIn("loopback", insecure["detail"])
+
+    def test_remote_insecure_startup_event_is_escalated(self):
+        with patch.object(server, "ObservabilityServer") as observer:
+            observer.return_value.port = 12002
+            with contextlib.redirect_stdout(io.StringIO()):
+                captured = self.run_raw(
+                    "--insecure", "--no-ws", "--host", "10.0.0.5",
+                    "--dangerously-allow-insecure-remote",
+                    "--observe-port", "12002",
+                )
+
+        events = captured["router"]._observability.snapshot()["events"]
+        insecure = next(e for e in events if e["name"] == "insecure_mode")
+        self.assertEqual(insecure["severity"], "error")
+        self.assertIn("REMOTE", insecure["detail"])
 
     def test_non_positive_timings_are_rejected_before_startup(self):
         for flag in ("--auth-timeout", "--heartbeat-interval", "--heartbeat-timeout"):

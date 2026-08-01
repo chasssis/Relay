@@ -177,3 +177,25 @@ ssh -N -L 12002:127.0.0.1:12002 operator@relay-host
 ```
 
 See `docs/security.md` for the trust boundary and what the dashboard can reveal.
+
+### Plaintext (`--insecure`) is loopback-only
+
+`--insecure` disables TLS and is accepted **only when every address the bind
+host resolves to is loopback**. The default bind is `0.0.0.0`, so
+`python server.py --insecure` is now refused rather than silently exposing
+plaintext to the network:
+
+```console
+python server.py --insecure --host 127.0.0.1     # allowed
+python server.py --insecure                      # refused (0.0.0.0)
+```
+
+The same gate applies to `client.py` and `tools/measure_latency.py`. Each has an
+explicit `--dangerously-allow-insecure-remote` escape hatch that requires
+`--insecure`, prints a prominent warning, and is intended only for an isolated
+lab network.
+
+The browser client has **no such override**. It accepts `ws://` only for
+`localhost`, `127.0.0.0/8`, or `::1`; anything else must be `wss://`. A page can
+be opened by anyone, so a UI control that disables transport encryption is not
+offered at all.

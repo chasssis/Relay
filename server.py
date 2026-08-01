@@ -21,6 +21,7 @@ from relay.heartbeat import (
     DEFAULT_PONG_DEADLINE,
     make_heartbeat_factory,
 )
+from relay.netaddr import describe_binding, is_loopback_host
 from relay.observability import ObservabilityHub, ObservabilityServer
 from relay.registry import ClientRegistry
 from relay.router import Router
@@ -50,6 +51,7 @@ def _start_ws_listener(
     ssl_context,
     origins: list[str | None],
     startup_timeout: float = WS_STARTUP_TIMEOUT,
+    require_loopback: bool = False,
 ) -> threading.Thread:
     """Start WSS and return only after bind succeeds or fails."""
     ready = threading.Event()
@@ -64,6 +66,7 @@ def _start_ws_listener(
                 ssl_context=ssl_context,
                 origins=origins,
                 ready=ready,
+                require_loopback=require_loopback,
             )
         except BaseException as exc:
             failures.put(exc)
@@ -84,6 +87,19 @@ def _start_ws_listener(
     except Empty:
         return thread
     raise failure
+
+
+_INSECURE_REMOTE_WARNING = """
+========================= INSECURE REMOTE MODE =========================
+ TLS is DISABLED and this server is bound to a remote-reachable address.
+ Binding: {binding}
+
+ Every message body and every password will cross the network in
+ plaintext, readable and modifiable by anything on the path.
+
+ This is never appropriate outside an isolated lab network.
+========================================================================
+"""
 
 
 def _audit_sink(path: Path, hub):
@@ -110,7 +126,15 @@ def main() -> None:
     parser.add_argument(
         "--insecure",
         action="store_true",
-        help="disable TLS for isolated development only",
+        help="disable TLS; accepted only when every resolved bind address is "
+             "loopback",
+    )
+    parser.add_argument(
+        "--dangerously-allow-insecure-remote",
+        action="store_true",
+        help="permit plaintext on a remote-reachable address. Requires "
+             "--insecure. Every message and password on this server will "
+             "cross the network in the clear.",
     )
     parser.add_argument("--cert", default="certs/dev.crt")
     parser.add_argument("--key", default="certs/dev.key")
@@ -152,6 +176,27 @@ def main() -> None:
     parser.add_argument("--no-ws", action="store_true",
                         help="disable the WebSocket listener")
     args = parser.parse_args()
+
+    insecure_remote_ok = args.dangerously_allow_insecure_remote
+    if insecure_remote_ok and not args.insecure:
+        parser.error(
+            "--dangerously-allow-insecure-remote requires --insecure; it has "
+            "no meaning for a TLS listener"
+        )
+    if args.insecure and not insecure_remote_ok:
+        for label, host in (("relay", args.host),):
+            if not is_loopback_host(host, args.port):
+                parser.error(
+                    f"refusing plaintext on a non-loopback {label} bind "
+                    f"({describe_binding(host, args.port)}). Bind 127.0.0.1, "
+                    "or pass --dangerously-allow-insecure-remote if you truly "
+                    "intend every message and password to cross the network in "
+                    "the clear."
+                )
+    if args.insecure and insecure_remote_ok:
+        print(_INSECURE_REMOTE_WARNING.format(
+            binding=describe_binding(args.host, args.port)
+        ))
 
     try:
         store = PasswordStore.from_file(args.users)
@@ -202,6 +247,7 @@ def main() -> None:
                 router=router,
                 ssl_context=ssl_context,
                 origins=origins,
+                require_loopback=args.insecure and not insecure_remote_ok,
             )
         except Exception as exc:
             parser.error(f"WebSocket listener failed to start: {exc}")
@@ -213,10 +259,27 @@ def main() -> None:
             parser.error(f"observability listener failed to start: {exc}")
         observer.start()
         hub.publish("server", "started", detail=f"observing on {observer.port}")
+        if args.insecure:
+            # Records that plaintext is in use and where, never a secret.
+            hub.publish(
+                "server", "insecure_mode",
+                severity="error" if insecure_remote_ok else "warning",
+                detail=(
+                    "plaintext on a REMOTE-REACHABLE bind"
+                    if insecure_remote_ok
+                    else "plaintext on loopback only"
+                ),
+            )
         print(f"[observe] read-only dashboard on "
               f"http://127.0.0.1:{observer.port} (loopback only)")
     try:
-        serve_tcp(args.host, args.port, router, ssl_context=ssl_context)
+        serve_tcp(
+            args.host, args.port, router,
+            ssl_context=ssl_context,
+            # Re-checked against the address actually bound: DNS can move
+            # between the argument check above and the bind below.
+            require_loopback=args.insecure and not insecure_remote_ok,
+        )
     finally:
         if observer is not None:
             observer.stop()

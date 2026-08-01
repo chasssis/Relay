@@ -5,6 +5,7 @@ import threading
 import time
 
 from relay.heartbeat import DEFAULT_WRITE_DEADLINE, set_write_deadline
+from relay.netaddr import bound_address, is_loopback_address
 from relay.protocol import (
     CODE_PROTOCOL,
     CODE_UNSUPPORTED_VERSION,
@@ -158,12 +159,21 @@ def _client_worker(
 def serve_tcp(host: str, port: int, router: Router,
               ssl_context=None, ready: threading.Event | None = None,
               stop: threading.Event | None = None,
-              write_deadline: float = DEFAULT_WRITE_DEADLINE) -> None:
+              write_deadline: float = DEFAULT_WRITE_DEADLINE,
+              require_loopback: bool = False) -> None:
     """Run a blocking thread-per-client listener."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((host, port))
+        # Check the address actually bound, not only the string the caller
+        # passed: DNS can move between the argument check and the bind, and the
+        # post-bind address is the honest thing to gate plaintext on.
+        if require_loopback and not is_loopback_address(bound_address(listener)):
+            raise RuntimeError(
+                "refusing to serve plaintext on non-loopback address "
+                f"{bound_address(listener)}"
+            )
         listener.listen()
         if stop is not None:
             listener.settimeout(0.1)

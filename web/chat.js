@@ -67,6 +67,30 @@ const RETRYABLE_OUTCOMES = new Set(["FAILED", "UNKNOWN"]);
 const $ = (id) => document.getElementById(id);
 $("server").value = `wss://${location.hostname || "127.0.0.1"}:12001`;
 
+// Plaintext ws:// is accepted only for a literal loopback host. Remote browser
+// operation is wss:// only and gets no dangerous override: the terminal client
+// and the benchmark tool have one because an operator runs them deliberately
+// on a machine they control, whereas a web page can be opened by anyone and a
+// UI toggle to disable transport encryption is an attractive-nuisance control.
+function insecureUrlIsAllowed(url) {
+  const text = String(url || "").trim();
+  // Decide whether the gate engages from the scheme text alone, so a parser
+  // failure can never be the reason plaintext is permitted.
+  if (!/^ws:\/\//i.test(text)) return true;
+  let hostname;
+  try { hostname = new URL(text).hostname; }
+  catch { return false; }              // unparseable ws:// fails CLOSED
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host === "::1" || host === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  // 127.0.0.0/8 — the whole loopback block, not just 127.0.0.1.
+  const octets = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  return Boolean(octets)
+    && octets.slice(1).every((part) => Number(part) <= 255)
+    && Number(octets[1]) === 127;
+}
+
 // ---- join flow ------------------------------------------------------------
 $("join-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -78,6 +102,14 @@ $("join-form").addEventListener("submit", (event) => {
   $("connect").disabled = true;
   $("connect").textContent = "connecting ...";
   $("join-error").hidden = true;
+  if (!insecureUrlIsAllowed($("server").value.trim())) {
+    resetJoinButton();
+    showJoinError(
+      "refusing to send your password over an unencrypted ws:// connection to "
+      + "a remote host — use wss://. There is deliberately no override here."
+    );
+    return;
+  }
   credentials = { username, password };
   // Clear the field the moment the value is captured.
   $("password").value = "";

@@ -33,6 +33,7 @@ import threading
 import time
 
 from relay.commands import parse_command
+from relay.netaddr import describe_binding, is_loopback_host
 from relay.protocol import (
     FrameDecoder,
     ProtocolError,
@@ -748,11 +749,34 @@ def main() -> None:
     )
     parser.add_argument("--cafile", default="certs/dev.crt")
     parser.add_argument(
+        "--dangerously-allow-insecure-remote",
+        action="store_true",
+        help="permit plaintext to a remote host. Requires --insecure. Your "
+             "password and every message will cross the network in the clear.",
+    )
+    parser.add_argument(
         "--no-reconnect",
         action="store_true",
         help="exit on connection loss instead of backing off and retrying",
     )
     args = parser.parse_args()
+
+    if args.dangerously_allow_insecure_remote and not args.insecure:
+        parser.error(
+            "--dangerously-allow-insecure-remote requires --insecure; it has "
+            "no meaning for a TLS connection"
+        )
+    if args.insecure and not args.dangerously_allow_insecure_remote:
+        if not is_loopback_host(args.host, args.port):
+            parser.error(
+                "refusing to send your password in plaintext to a non-loopback "
+                f"host ({describe_binding(args.host, args.port)}). Drop "
+                "--insecure to use TLS, or pass "
+                "--dangerously-allow-insecure-remote if you truly intend it."
+            )
+    if args.insecure and args.dangerously_allow_insecure_remote:
+        print("! INSECURE: no TLS, remote host — your password and every "
+              "message will cross the network in plaintext")
 
     controller = None
     try:

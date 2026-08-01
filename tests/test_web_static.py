@@ -151,6 +151,7 @@ const context = {
   document,
   location: { hostname: "127.0.0.1", reload() {} },
   WebSocket: FakeWebSocket,
+  URL,
   setTimeout, clearTimeout, setInterval, clearInterval,
   Math: Object.create(Math, { random: { value: () => 0.5 } }),
   Date,
@@ -604,6 +605,69 @@ class TestWebStateAndLayout(unittest.TestCase):
             "joinErrorShown": True,
             "connectButtonUsable": True,
         })
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required")
+    def test_remote_plaintext_websockets_are_refused_with_no_override(self):
+        # Behavioural, not a source grep: the harness drives the real join
+        # handler and asserts no socket is created and no password is sent.
+        # (A grep would only prove a string exists — see the checkpoint.)
+        scenario = r"""
+            const results = {};
+            for (const url of [
+              "ws://relay.example.com:12001",
+              "ws://10.0.0.5:12001",
+              "ws://192.168.1.10:12001",
+              "ws://[2001:db8::1]:12001",
+              "ws://128.0.0.1:12001",
+            ]) {
+              elements.server.value = url;
+              const before = sockets.length;
+              join();
+              results[url] = {
+                noSocket: sockets.length === before,
+                errorShown: elements["join-error"].hidden === false,
+                connectUsable: elements.connect.disabled === false,
+              };
+            }
+            console.log(JSON.stringify(results));
+        """
+        for url, outcome in run_harness(scenario).items():
+            with self.subTest(url=url):
+                self.assertEqual(outcome, {
+                    "noSocket": True,
+                    "errorShown": True,
+                    "connectUsable": True,
+                })
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required")
+    def test_loopback_and_secure_urls_still_connect(self):
+        scenario = r"""
+            const results = {};
+            for (const url of [
+              "ws://localhost:12001",
+              "ws://127.0.0.1:12001",
+              "ws://127.0.0.53:12001",
+              "ws://[::1]:12001",
+              "wss://relay.example.com:12001",
+            ]) {
+              elements.server.value = url;
+              const before = sockets.length;
+              join();
+              results[url] = sockets.length === before + 1;
+            }
+            console.log(JSON.stringify(results));
+        """
+        for url, connected in run_harness(scenario).items():
+            with self.subTest(url=url):
+                self.assertTrue(connected, f"{url} should have been allowed")
+
+    def test_the_browser_offers_no_dangerous_insecure_override(self):
+        # The terminal client and benchmark tool have an explicit override
+        # because an operator runs them deliberately; a web page can be opened
+        # by anyone, so a UI toggle disabling transport encryption is not
+        # offered at all.
+        self.assertNotIn("dangerously", self.js.lower())
+        self.assertNotIn("dangerously", self.html.lower())
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")
     def test_fatal_auth_failure_after_a_session_offers_visible_recovery(self):

@@ -7,6 +7,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve
 
 from relay.heartbeat import DEFAULT_WRITE_DEADLINE, set_write_deadline
+from relay.netaddr import bound_address, is_loopback_address
 from relay.protocol import (
     CODE_PROTOCOL,
     CODE_UNSUPPORTED_VERSION,
@@ -45,7 +46,8 @@ def serve_ws(host: str, port: int, router: Router,
              ssl_context=None, ready: threading.Event | None = None,
              stop: threading.Event | None = None,
              origins: list[str | None] | None = None,
-             write_deadline: float = DEFAULT_WRITE_DEADLINE) -> None:
+             write_deadline: float = DEFAULT_WRITE_DEADLINE,
+             require_loopback: bool = False) -> None:
     """Blocking WebSocket accept loop (thread per connection internally)."""
 
     def handler(conn) -> None:
@@ -118,6 +120,11 @@ def serve_ws(host: str, port: int, router: Router,
 
     with serve(handler, host, port, ssl=ssl_context, origins=origins,
                max_size=MAX_FRAME) as server:
+        if require_loopback and not is_loopback_address(bound_address(server.socket)):
+            raise RuntimeError(
+                "refusing to serve plaintext WebSocket on non-loopback address "
+                f"{bound_address(server.socket)}"
+            )
         bound_port = server.socket.getsockname()[1]
         if ready is not None:
             ready.port = bound_port

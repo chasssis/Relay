@@ -22,9 +22,9 @@ import time
 from collections import Counter, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from ipaddress import ip_address
 from pathlib import Path
 
+from relay.netaddr import is_loopback_host
 from relay.protocol import format_server_time
 
 MAX_EVENTS = 200
@@ -89,13 +89,13 @@ def _bounded(value: object, limit: int) -> str | None:
 
 
 def is_loopback(host: str) -> bool:
-    """Reject the wildcard addresses, which are remote-reachable."""
-    if host in ("", "0.0.0.0", "::"):
-        return False
-    try:
-        return ip_address(host).is_loopback
-    except ValueError:
-        return host == "localhost"
+    """Loopback check for a bind address or a Host header.
+
+    Delegates to ``relay.netaddr`` so this module does not carry a second,
+    drifting definition of "loopback"; see that module for why wildcards,
+    multi-address resolution, and IPv4-mapped IPv6 all need explicit handling.
+    """
+    return is_loopback_host(host)
 
 
 def host_header_is_loopback(header: str | None) -> bool:

@@ -40,6 +40,7 @@ from relay.protocol import (  # noqa: E402
     make_exit_request,
     make_pong_response,
 )
+from relay.netaddr import describe_binding, is_loopback_host  # noqa: E402
 from relay.registry import ClientRegistry  # noqa: E402
 from relay.router import Router  # noqa: E402
 from relay.store import MessageStore  # noqa: E402
@@ -189,6 +190,13 @@ def main() -> None:
         action="store_true",
         help="measure plaintext TCP for isolated comparison only",
     )
+    parser.add_argument(
+        "--dangerously-allow-insecure-remote",
+        action="store_true",
+        help="permit plaintext measurement against a remote host. Requires "
+             "--insecure; the benchmark account password crosses the network "
+             "in the clear.",
+    )
     parser.add_argument("--cafile", type=Path, default=ROOT / "certs/dev.crt")
     parser.add_argument("--csv", type=Path)
     args = parser.parse_args()
@@ -202,6 +210,18 @@ def main() -> None:
         parser.error("--sender and --recipient are required with --host")
     if remote and not args.server_commit:
         parser.error("--server-commit is required for remote evidence")
+    if args.dangerously_allow_insecure_remote and not args.insecure:
+        parser.error(
+            "--dangerously-allow-insecure-remote requires --insecure"
+        )
+    if remote and args.insecure and not args.dangerously_allow_insecure_remote:
+        if not is_loopback_host(args.host, args.port):
+            parser.error(
+                "refusing to measure plaintext against a non-loopback host "
+                f"({describe_binding(args.host, args.port)}). Drop --insecure, "
+                "or pass --dangerously-allow-insecure-remote if you truly "
+                "intend the benchmark password to cross the network in clear."
+            )
     use_tls = not args.insecure
     if use_tls and not args.cafile.is_file():
         parser.error(f"trusted certificate not found: {args.cafile}")
