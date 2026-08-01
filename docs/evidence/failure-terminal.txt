@@ -1,0 +1,14 @@
+* you are alice#0420
+* online: alice#0420
+* online: alice#0420, bob#9556
+    [...] accepted (message f57453f4-da09-4449-a182-772427ffd8ae -> bob#9556: Baseline message one - the delivery path works.)
+    [+] delivered (message f57453f4-da09-4449-a182-772427ffd8ae -> bob#9556: Baseline message one - the delivery path works.)
+    [++] read (message f57453f4-da09-4449-a182-772427ffd8ae -> bob#9556: Baseline message one - the delivery path works.)
+    [...] accepted (message 49c0f1f0-2852-4326-82b7-42285cc9138b -> bob#9556: Second message - the injector drops this delivery.)
+    [!] failed (DELIVERY_FAILED: recipient transport write failed) (message 49c0f1f0-2852-4326-82b7-42285cc9138b -> bob#9556: Second message - the injector drops this delivery.) — .retry 2
+* online: alice#0420
+* online: alice#0420, bob#4927
+! bob#9556 is not connected now — resend with: .msg <id> Second message - the injector drops this delivery.
+    [...] accepted (message 00483221-0d32-4988-ad57-15ce9d721aaf -> bob#4927: Second message - the injector drops this delivery.)
+    [+] delivered (message 00483221-0d32-4988-ad57-15ce9d721aaf -> bob#4927: Second message - the injector drops this delivery.)
+    [++] read (message 00483221-0d32-4988-ad57-15ce9d721aaf -> bob#4927: Second message - the injector drops this delivery.)

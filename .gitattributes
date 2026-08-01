@@ -9,3 +9,7 @@
 *.jpg binary
 *.crt binary
 *.key binary
+
+# Evidence transcripts are byte-exact captures whose SHA-256 is recorded in
+# docs/failure-injection.md; normalizing line endings would break the hashes.
+docs/evidence/*.txt -text

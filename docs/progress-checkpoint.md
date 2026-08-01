@@ -194,14 +194,45 @@ median 0.175 ms / p95 0.317 ms, commit-stamped by the tool.
 ### Test results
 
 ```
-python selftest.py -> summary: 423 run, 0 skipped, 0 failed, 0 errors (x3 consecutive)
+python selftest.py -> summary: 424 run, 0 skipped, 0 failed, 0 errors (x3 consecutive)
 python -m unittest discover -s e2e -t . -> Ran 8 tests, OK (x3 consecutive)
 ```
 
+**One observed, unattributed error — recorded rather than discarded.** In a
+sequence of ~21 selftest runs on 2026-08-01, exactly one run reported
+`424 run, 0 skipped, 0 failed, 1 errors`. That run's output was not
+captured, so the erroring test cannot be named; the surrounding runs and 18
+consecutive captured runs afterwards (including 14 in a hunting loop) were
+all clean, and the error has not reproduced. It occurred in the first run
+after the evidence-run rehearsal had started and killed server subprocesses
+on the default ports, which is a plausible but unproven environmental
+explanation. Two consequences: totals-bearing runs now always capture their
+output (an uncaptured red run is unactionable, which is its own defect
+class), and this stays recorded here until it is either reproduced and named
+or the report states it exactly this way. The evidence run proceeded on the
+strength of the 18-clean captured record.
+
+### The evidence run — executed
+
+Rehearsed once end to end uncaptured, then executed once for the record at
+commit `9652716`, exactly as `docs/failure-injection.md` documents (that file
+now carries the full expected-vs-observed timeline, durations, IDs, and
+artifact hashes). Highlights: failure detection 0.05 s; the backoff
+countdown screenshot caught at +0.05 s showing `reconnecting in 1s
+(attempt 1/8)`; reauthentication as a new identity in 0.88 s; `.retry 2`
+refusing the stale recipient verbatim and the manual `.msg` delivering
+exactly once under a new UUID; the dashboard showing `fault.injected`,
+`dm.failed` (the event this phase's catalog work made exist), and the
+disconnect/reauth chain once each; and a clean three-channel redaction
+sweep with positive controls. The transcript demonstrates `_print_safe()`'s
+cp1252 fallback in situ: receipt ticks render as `[+]`/`[++]` in the
+redirected capture.
+
 ### Remaining in Phase 10
 
-The manual controlled failure run (the 10-step timeline, screenshots,
-transcript), then the report.
+`docs/evidence/failure-terminal.png` (the plan wants a manually photographed
+terminal window; the authoritative `.txt` transcript exists), the README
+testing-section update deferred by review pass 3, and the final report.
 
 ---
 
