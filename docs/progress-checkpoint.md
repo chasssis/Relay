@@ -1,6 +1,128 @@
 # Relay v3 — Progress Checkpoint
 
-## Phase just completed
+## Phase in progress
+
+**Phase 10 — Automated testing, CI, and documentation expansion.** The
+implementation work below is done; the manual evidence run and the report
+remain. (Phase 9 and earlier are recorded below.)
+
+### Phase 10 groundwork (first commit)
+
+Recorded here because the checkpoint is the report's source: the skip audit
+found 17 sites behind 4 environment gates (Node ×14, websockets, generated
+certs), all conditional on environment rather than early-return vacuity.
+`.msg` and `.reply` gained the current-roster guard `.retry` already had,
+closing the backoff-misdirection threat row (a command typed during backoff
+executes against the *next* generation, where a connection-scoped id can
+belong to someone else). `OutgoingHistory` is bounded with outcome-aware
+eviction — settled records evicted first, because `.retry <n>` resolves a
+NUMBER and the retryable records are exactly the ones naive oldest-first
+eviction would drop. WebSocket origin tests are mutation-verified
+(`origins=None` admits every hostile Origin, so the allowlist provably does
+the rejecting), TLS negative tests carry a positive control, a
+listener-enumeration test fails any future `serve_*` lacking the post-bind
+loopback re-check, and a windows-latest CI job now runs the win32
+`SO_SNDTIMEO` branch — with Node, certs, and the same zero-skip gate as the
+Linux matrix, so the per-job rule holds there too.
+
+### Docs catalogs, two-sided parity, and the defect writing them surfaced
+
+The plan requires auth-audit and observability-event catalogs; neither
+existed in any doc. Sequencing followed the method: parity tests first,
+confirmed red, then the docs pass driven red-to-green. All three catalogs
+(wire codes included — its pre-existing test was one-sided) are now parity
+tested in BOTH directions, and each reverse direction was mutation-verified
+by planting a fabricated entry in the doc and watching the test fail.
+
+The catalogs are pinned to the code, not just the docs: `AUDIT_EVENTS`
+(relay/auth.py) is proven by driving the Authenticator through all four
+outcomes; `EVENT_NAMES` (relay/observability.py) is proven by a full-lifecycle
+router drive, a source scan of the literal publish sites, and a
+reconstruction of the two dynamic sites (DM outcomes, the audit mirror) whose
+union must equal the catalog exactly — an orphan entry fails.
+
+Writing the catalog surfaced a real defect: **a genuine or injected delivery
+failure published no `dm.failed` event at all.** `_delivery_failed` sends the
+FAILED outcome directly rather than through dispatch, and nothing on that
+path published — so the one event the failure-evidence run exists to capture
+(plan step 9) was invisible on the dashboard, and `outcome.FAILED` was never
+counted for real delivery failures. Confirmed red with a targeted test, then
+fixed. Also corrected: `docs/security.md` claimed "a failed authentication
+publishes no username at all" — true only of the router's `auth.failed`
+event; the audit mirror republishes every audit event with the canonical
+username, the same disclosure the JSONL log makes. The doc now says exactly
+that. The plan's explicit "Residual risks" section now exists in
+`docs/security.md`.
+
+### Browser E2E over real WSS, and what it caught immediately
+
+`e2e/test_web_e2e.py` (Playwright, `requirements-dev.txt`, separate
+`browser-e2e` CI job): real Chromium loads `web/index.html` over HTTP and
+connects `wss://` to a real `server.py` subprocess. Eight tests cover the
+plan's scenario list — auth with connection-scoped identity, heartbeat on the
+receiver path, cross-transport DM to READ with visible labels, live
+redaction with positive controls (snapshot and raw SSE bytes), the `ws://`
+gate refused by the real URL parser (the behavioural proof Phase 8 booked
+here), injected failure driving sender-FAILED plus browser reconnect
+countdown and a new identity, browser retry under a new id with the
+stale-recipient refusal, and pending→UNKNOWN with no implicit resend and an
+exactly-once explicit retry. The injected-failure tests are the plan's
+automated real-socket fault test. Policy: missing Playwright or Chromium is a
+hard ERROR, never a skip, and the CI job fails on any skip in the log.
+
+**The suite caught a production defect on its first run.** `web/style.css`
+gives `.overlay` and `#app` author-level `display` rules, and an author
+`display` beats the UA's `[hidden]{display:none}` — so after login the join
+overlay stayed on screen with the chat app rendered beneath it. Every browser
+test until now executed `chat.js` in a Node VM with a fake DOM and no CSS:
+the `hidden`-attribute contract was asserted logically and never rendered.
+That is the unit-strong/seam-blind pattern's fourth instance, and the live
+demo would have opened on it. Fixed with `[hidden]{display:none !important}`.
+
+**The harness itself contained the phase's subtlest bug.** The first TcpUser
+helper wrote from the caller's thread while its pump thread read in timeout
+mode. Concurrent `SSL_read`/`SSL_write` on one SSL object is undefined
+behaviour in OpenSSL: about one connection in twenty lost its AUTH frame
+silently — both peers healthy, both waiting, nothing on the wire — and under
+repetition it surfaced loudly as `ssl.SSLError: [BIO: UNINITIALIZED]`.
+Diagnosed by escalating instrumentation (fresh-connection probe, counter
+snapshots, in-process server with a single-threaded client: 0/120; the same
+server with the concurrent-pump client: reproduced), fixed by putting every
+SSL operation on the pump thread with a send queue: 0 failures in 60 runs,
+then three consecutive clean full-suite runs. Recorded precisely: what is
+PROVEN broken is timeout-mode concurrent use in the test harness. The
+production client uses blocking mode with a send lock — a different, widely
+used pattern that was NOT shown to fail; no production defect is claimed, and
+the observation is left here for a future phase to examine rather than
+amplified into one (the serve_ws lesson).
+
+### Evidence-run preparation
+
+`docs/failure-injection.md` is templated ahead of capture: expected-vs-
+observed timeline, IDs, durations, artifact hashes — with step 8's narration
+settled in advance (`.retry` refuses the stale recipient BY DESIGN and
+instructs a manual `.msg`; the transcript will show exactly that). The cp1252
+transcript-capture smoke test passed against the real `client.py` with stdout
+redirected: the unicode DM rendered via the encoding fallback, the receiver
+thread survived, exit 0. Performance evidence is collected:
+`docs/evidence/latency-loopback-tls.{md,csv}` — 200 samples, loopback TLS,
+median 0.175 ms / p95 0.317 ms, commit-stamped by the tool.
+
+### Test results
+
+```
+python selftest.py -> summary: 423 run, 0 skipped, 0 failed, 0 errors (x3 consecutive)
+python -m unittest discover -s e2e -t . -> Ran 8 tests, OK (x3 consecutive)
+```
+
+### Remaining in Phase 10
+
+The manual controlled failure run (the 10-step timeline, screenshots,
+transcript), then the report.
+
+---
+
+## Phase 9 (completed earlier)
 
 **Phase 9 — Controlled one-shot delivery failure.** (Phases 4-8 are recorded
 below.)
