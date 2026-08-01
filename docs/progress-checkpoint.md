@@ -96,6 +96,89 @@ used pattern that was NOT shown to fail; no production defect is claimed, and
 the observation is left here for a future phase to examine rather than
 amplified into one (the serve_ws lesson).
 
+### The SSL threading disposition (before the evidence run, on purpose)
+
+The harness comment as first written said "concurrent SSL_read/SSL_write on
+one SSL object is undefined behaviour — do not do it," which is true and was
+also, read literally, a description of the production clients and server.
+Before capturing permanent evidence artifacts from a live TLS session, the
+boundary was verified against the code rather than asserted from memory:
+
+- **Server TCP pre-auth** reads in timeout mode, but every write in that
+  state — AUTH replies, deadline expiry, transport protocol errors — is
+  performed by the reader thread itself (`expire_auth` and `SERVER_FULL`
+  call sites checked; heartbeat starts only after `AUTH_SUCCESS` is written;
+  roster broadcasts iterate registry members, which pre-auth sessions are
+  not). No overlap is possible.
+- **Server TCP post-auth** reads in blocking mode (`settimeout(None)` before
+  each receive), with router/heartbeat/roster writers serialized by the
+  per-session I/O and wire locks.
+- **The WS transport** never touches its socket: the `websockets` sync
+  library does all socket reads on one internal `recv_events_thread` and
+  serializes sends with its own mutex (verified from the installed library
+  source, not its docs).
+- **The terminal client** always reads blocking-mode with lock-serialized
+  writes — except one window: the receiver thread was started *before* the
+  AUTH frame was written, putting a blocking read concurrently with a write
+  exactly where TLS 1.3 session tickets arrive, isomorphic to where the
+  harness lost frames. That was the free fix: AUTH is now written first and
+  the receiver started after (guard test confirmed red against the old
+  order first; `AUTH_SUCCESS` just waits in the kernel buffer).
+- **The benchmark tool** reads in timeout mode but is single-threaded on its
+  socket.
+
+Conclusion, now written up in `docs/security.md` ("TLS objects and
+threads"): the proven-failing variant — timeout-mode read overlapping a
+write — is unreachable in production. The remaining blocking-read ∥
+lock-serialized-writes pattern is not formally warranted by OpenSSL and is
+accepted on the variant distinction plus the empirical record, with the
+failure signature documented so a future occurrence gets read against that
+section instead of being filed as a network bug. The harness comment was
+narrowed to say exactly what was observed.
+
+### E2E coverage against the plan's scenario list
+
+The plan enumerates eleven E2E scenarios; the suite has eight tests. The
+mapping, so coverage is checkable rather than claimed:
+
+| Plan scenario | Covered by |
+|---|---|
+| auth | `test_authenticates_over_wss_and_gets_a_connection_scoped_identity` |
+| heartbeat | `test_heartbeat_is_answered_on_the_receiver_path` |
+| cross-transport DM | `test_cross_transport_dm_with_visible_outcome_labels_reaching_read` |
+| outcome rendering | same cross-transport test (pending → ✓✓ read labels) plus `test_browser_retry_uses_a_new_id_and_refuses_the_stale_identity` (✕ failed) |
+| injected failure | `test_injected_failure_fails_sender_and_drives_browser_reconnect` and the browser-retry test |
+| reconnect countdown | `test_injected_failure_…` (MutationObserver-recorded states; `attempt 1/8` regex) |
+| reauthentication / new identity | `test_injected_failure_…` and `test_browser_retry_…` (old ≠ new `#me` in both) |
+| pending → unknown | `test_pending_becomes_unknown_and_only_explicit_retry_resends` |
+| no implicit resend | the pending→unknown test (`dm.accepted` stays 0 across reconnect) and the injected test (dropped DM absent after recovery) |
+| explicit retry | the pending→unknown test (new-id assertion, exactly-once) and the browser-retry test (stale refusal → re-target → delivered once) |
+| live observability redaction | `test_observability_redacts_live_browser_traffic` (snapshot + raw SSE, positive controls) plus the injected test's dashboard assertions |
+
+The twelfth test, `test_remote_plaintext_ws_url_is_refused_by_the_real_url_parser`,
+is not on the plan's list: it is the behavioural proof of the Phase 8
+`ws://` gate that Phase 8 explicitly booked for this suite.
+
+### The newest defect-table row, stated at full strength
+
+Review pass 2 found that **"a retry always creates a new message ID" had no
+test anywhere in the corpus** — mutating `retryMessage` to reuse the
+original id survived every Node test and every E2E test as first written.
+This is not a minor untested property: it is the central mechanism of
+locked design decision "never automatically resend an indeterminate DM",
+the no-accidental-duplicates guarantee the entire UNKNOWN/retry design
+exists to provide. It went unpinned for five phases while everything around
+it was mutation-swept — the starkest instance of the vacuous-test class so
+far, because it is not a test that could not fail but **no test at all on a
+headline invariant**. (The Node test that appears to cover it,
+`test_in_flight_message_becomes_unknown_and_offers_retry`, actually pins a
+composer re-send; the E2E `dm.accepted == 3` count was satisfiable by a
+reused id because the stranded id never reached the server.) Now pinned by
+an assertion proven to fail under exactly that mutation. That this survived
+to the second pass of a three-pass review is the argument for capped
+multiple passes, and it belongs in the report's defect table as the final
+row.
+
 ### Evidence-run preparation
 
 `docs/failure-injection.md` is templated ahead of capture: expected-vs-

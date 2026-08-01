@@ -285,6 +285,48 @@ independently of N would require concurrent or queued roster delivery, which
 is a larger change to the tested global-lock/I-O separation than this fix was
 scoped to make.
 
+## TLS objects and threads
+
+OpenSSL does not formally warrant using one SSL object from two threads at
+once, even split reader/writer. Relay's threading was audited against that
+fact after the E2E harness demonstrated a real failure: a thread reading in
+**timeout mode** (`settimeout` puts the fd in non-blocking mode, so
+`SSL_read` runs WANT_READ retry loops with partially consumed internal
+state) while another thread wrote lost the AUTH frame silently about one
+connection in twenty, and under repetition surfaced as
+`ssl.SSLError: [BIO: UNINITIALIZED]`.
+
+The verified boundary, per component and connection state:
+
+| Component | State | Read mode | Writers concurrent with a possible in-flight read |
+|---|---|---|---|
+| Server TCP | pre-auth | timeout (auth deadline) | **none** — AUTH replies, deadline expiry, and transport protocol errors are all written by the reader thread itself |
+| Server TCP | post-auth | blocking (`settimeout(None)` before each receive) | router / heartbeat / roster threads, serialized against each other by the per-session I/O lock and wire lock |
+| Server WS | all | delegated | the `websockets` library owns the socket: one internal receive thread, sends serialized by its own locking; Relay never touches the socket directly |
+| Terminal client | all | blocking (set once at connect) | receiver's PONG/ACK_READ and controller commands, serialized by the send lock; the AUTH frame is written **before** the receiver thread starts |
+| Benchmark tool | all | timeout | **none** — the tool is single-threaded on its socket |
+
+Two facts follow. First, **the failing variant is unreachable in
+production**: nowhere does a timeout-mode read overlap a write. Everywhere a
+concurrent reader exists, it reads in blocking mode — parked in the kernel,
+not mid-retry-loop — with all writers serialized against each other by a
+lock. Second, that remaining pattern (blocking read ∥ lock-serialized
+writes) is still not formally warranted by OpenSSL; it is the pattern much
+of the threaded-TLS ecosystem quietly relies on. It is accepted here on the
+variant distinction above plus the empirical record: hundreds of real-TLS
+integration runs and the browser E2E suite have produced zero occurrences
+in the blocking pattern, while the timeout-mode variant reproduced at ~5%
+within sixty connections.
+
+If this ever did fail, it would look like the harness failure looked: a
+frame silently lost with both peers healthy and idle — the client waiting
+for a response the server never got — or an `ssl.SSLError` naming internal
+OpenSSL state on an otherwise sound connection. Either symptom on a TLS
+session with concurrent activity should be read against this section before
+being filed as a network or protocol bug. The clean fix, if it is ever
+needed, is the one the E2E harness uses: confine every SSL call for a
+connection to one thread and feed writers through a queue.
+
 ## Residual risks
 
 What remains open by design or by scope, consolidated from the threat table

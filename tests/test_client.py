@@ -894,6 +894,39 @@ class TestClientController(unittest.TestCase):
         self.assertFalse(thread.is_alive(), "controller did not finish")
         return output.getvalue()
 
+    def test_auth_is_written_before_the_receiver_thread_starts(self):
+        """No thread may be inside a read while AUTH is being written.
+
+        Concurrent SSL_read/SSL_write on one SSL object is what lost AUTH
+        frames in the E2E harness (timeout-mode variant, ~1 in 20). The
+        client's receiver reads in blocking mode — a different, weaker
+        overlap — but during connection setup the overlap is free to remove
+        entirely: write AUTH first, then start the receiver. The probe socket
+        fails the AUTH write, so if the order is correct the receiver thread
+        must never have started at all.
+        """
+        events = []
+
+        class AuthRejectingSocket(FakeSocket):
+            def sendall(self, data):
+                events.append("auth-write")
+                raise OSError("connection reset")
+
+        controller, _ = self.controller(
+            [AuthRejectingSocket()], reconnect=False
+        )
+        original = client.ClientSession.receive_loop
+
+        def record(session):
+            events.append("receiver-started")
+            return original(session)
+
+        with patch("client._read_input"), \
+                patch.object(client.ClientSession, "receive_loop", record):
+            self.run_controller(controller)
+
+        self.assertEqual(events, ["auth-write"])
+
     def test_one_input_thread_is_shared_across_reconnects(self):
         sockets = [FakeSocket([auth_frames()]) for _ in range(3)]
         controller, produced = self.controller(sockets)

@@ -663,9 +663,18 @@ class ClientController:
         session = ClientSession(sock, self.history)
         self.session = session
         receiver = threading.Thread(target=session.receive_loop, daemon=True)
-        receiver.start()
         try:
+            # AUTH is written BEFORE the receiver starts, so no thread can be
+            # inside a read on this SSL object while the write is in flight —
+            # the post-handshake window is exactly when TLS 1.3 session
+            # tickets arrive, and a concurrent read/write overlap there is
+            # what silently lost AUTH frames in the E2E harness. The server's
+            # AUTH_SUCCESS simply waits in the kernel buffer until the
+            # receiver starts a moment later; nothing is lost by ordering it
+            # this way, and the client's pre-auth I/O becomes single-threaded,
+            # matching the server's.
             session.send(make_auth_request(self.username, self._password))
+            receiver.start()
             if not session.auth_complete.wait(CONNECT_TIMEOUT):
                 raise ProtocolError("authentication timed out")
             if not session.authenticated.is_set():
@@ -680,7 +689,10 @@ class ClientController:
         finally:
             session.stop_event.set()
             self._shutdown_socket(sock)
-            receiver.join(1)
+            # The receiver never starts if the AUTH write itself fails, and
+            # joining an unstarted thread raises.
+            if receiver.ident is not None:
+                receiver.join(1)
             self.policy.note_offline()
             self._mark_in_flight_unknown()
             self.session = None

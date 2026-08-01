@@ -361,12 +361,17 @@ class TcpUser:
     Every SSL operation — send and receive alike — happens on the single pump
     thread; `send()` only enqueues. This is not a style choice: an earlier
     version of this harness wrote from the caller's thread while the pump read
-    in timeout mode, and concurrent SSL_read/SSL_write on one SSL object is
-    undefined behaviour in OpenSSL. About one connection in twenty lost its
-    AUTH frame silently (both peers left waiting on a healthy-looking socket),
-    and under repetition it surfaced outright as
-    `ssl.SSLError: [BIO: UNINITIALIZED]`. Do not reintroduce a second thread
-    that touches `self.sock`.
+    in TIMEOUT mode (``settimeout`` puts the fd in non-blocking mode, so
+    SSL_read runs WANT_READ retry loops with partially consumed internal
+    state), and that specific overlap — a timeout-mode read concurrent with a
+    write on one SSL object — lost the AUTH frame silently about one
+    connection in twenty, surfacing under repetition as
+    ``ssl.SSLError: [BIO: UNINITIALIZED]``. Production never combines those
+    two: its concurrent-reader states use blocking reads with lock-serialized
+    writes, and its timeout-mode reads are single-threaded — the verified
+    boundary is written up in docs/security.md ("TLS objects and threads").
+    Do not reintroduce a second thread that touches ``self.sock`` here: this
+    harness has no reason to run near that edge at all.
     """
 
     def __init__(self, port, username):
