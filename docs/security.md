@@ -35,10 +35,61 @@ in memory. Therefore, the server host and its private key are trusted.
 | Malformed or oversized input | Frame, field, body, identifier, and roster limits; strict fields | Many valid maximum-size messages can still consume resources. There is no per-client message-rate limiter. |
 | Memory exhaustion | Message store is bounded by count | The store is count-bounded rather than byte-budgeted. |
 | Connection/resource exhaustion | Setup/TLS timeouts and WebSocket queue/size limits | Thread-per-connection architecture is not designed for production-scale DoS resistance. |
-| Abrupt network failure | EOF/error cleanup, idempotent disconnect, roster update | A silent half-open path may take time to detect because application heartbeats aren't implemented. |
+| Unreapable session behind a stalled write | Every accepted socket gets an `SO_SNDTIMEO` write deadline (`DEFAULT_WRITE_DEADLINE`, 10s); an expired write is fatal and evicts the session | A slow consumer is disconnected rather than throttled, and a peer that reads slowly but steadily is never disconnected. See "Bounded write deadline" below. |
+| Abrupt network failure | EOF/error cleanup, idempotent disconnect, roster update, application heartbeat (`PING`/`PONG`) | A half-open path is detected within one heartbeat interval plus the PONG deadline (15s + 10s by default, configurable with `--heartbeat-interval` and `--heartbeat-timeout`), not instantly. |
 | TLS private-key theft | Key is ignored by Git and remains on server | The development key is unencrypted on disk. Host compromise exposes it. |
 | Audit disclosure/tampering | Audit records omit passwords and message bodies | Logs contain usernames, peer addresses, and timestamps and need filesystem protection. |
 | Server compromise | Small dependency set, strict input handling, no persistent messages | Server compromise defeats transport confidentiality because the server is trusted. |
+
+## Bounded write deadline
+
+Relay writes to client sockets from several threads: the router, the roster
+broadcaster, and — since the application heartbeat was added — a per-session
+heartbeat worker. Every one of those writes goes through a per-session I/O lock
+and then a blocking `sendall()`.
+
+**The original limitation.** A blocking write with no deadline can stall for as
+long as the kernel's retransmit timer allows, which is minutes. This predates
+the heartbeat: any write to a peer that has stopped draining its receive window
+could stall, and while it did, that session's roster sends and its close were
+serialized behind it. The heartbeat made the consequence considerably worse
+rather than creating it. A heartbeat worker that stalls inside its own `PING`
+write never reaches its PONG deadline, so it can never reap the session it is
+blocked on — the session survives in the registry and the roster far past the
+interval-plus-deadline bound the documentation promises, and even an explicit
+`disconnect()` of that session blocks behind the same lock.
+
+The trigger is not a client that stops reading altogether: such a client also
+stops answering PONG and is evicted normally, long before a small periodic
+`PING` could fill a socket buffer. The trigger is a *slow consumer under
+burst* — a throttled browser tab or a degraded link during roster churn.
+
+**Why a write deadline and not a lock change.** The obvious alternative is to
+stop serializing on the per-session I/O lock. That lock is a locked design
+decision: it provides roster freshness ordering and router send-versus-close
+ordering, and the concurrency tests depend on it. Restructuring it would
+re-open invariants that are already tested, to solve a problem whose real cause
+is an unbounded wire write rather than the lock itself. Bounding the write
+fixes the cause, keeps the lock semantics untouched, and converts an
+indefinite stall into an ordinary, already-handled write failure.
+
+**How it is implemented.** `relay.heartbeat.set_write_deadline()` sets
+`SO_SNDTIMEO` on every accepted socket, in both transports, before any thread
+can write to it. `socket.settimeout()` is deliberately *not* used: the TCP
+reader thread resets the socket timeout on every loop iteration, so a deadline
+set that way would be clobbered almost immediately. `SO_SNDTIMEO` is a
+kernel-level option those calls leave alone, and it governs precisely the
+blocking-mode writes that can stall. The option is `struct timeval` on POSIX
+and a `DWORD` of milliseconds on Windows; both are handled.
+
+An expired write is **fatal for that connection**. It may have written a
+partial frame, so the byte stream — and, on WebSocket, the library's framing
+state — is no longer coherent. It is never retried and never skipped: the
+session is evicted through the ordinary `Router.disconnect()` path. For the
+same reason, roster broadcasts now distinguish a deliberate skip (no identity
+yet, stale version, already delivered) from a genuine write failure, and
+converge failures on `disconnect()` so a bounded stall cannot leave a ghost in
+the roster.
 
 ## Security assumptions
 

@@ -1,11 +1,21 @@
 import os
+import threading
+import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from relay.protocol import encode_frame
+from relay.heartbeat import make_heartbeat_factory
+from relay.protocol import FrameDecoder, encode_frame, make_dm_request
+from relay.registry import ClientRegistry
+from relay.router import Router
+from relay.store import MessageStore
+from relay.tcp import serve_tcp
+from tests.helpers import TEST_PASSWORD, AllowAllAuthenticator
 from tools.measure_latency import (
     FramedSocket,
     authenticate,
+    connect,
     password_from_env_or_prompt,
     percentile,
 )
@@ -24,17 +34,29 @@ class ChunkSocket:
 
 
 class TestFramedSocket(unittest.TestCase):
-    def test_matching_skips_unrelated_pending_and_reads_more(self):
+    def test_matching_skips_unrelated_and_requires_delivered_outcome(self):
         roster = {"type": "CLIENT_LIST", "clients": ["alice#1"]}
-        ack = {"type": "ACK_DELIVERED", "msg_id": "m1"}
-        client = FramedSocket(ChunkSocket([encode_frame(ack)]))
-        client.pending.append(roster)
+        accepted = {
+            "type": "DM_OUTCOME",
+            "msg_id": "m1",
+            "outcome": "ACCEPTED",
+        }
+        delivered = {
+            "type": "DM_OUTCOME",
+            "msg_id": "m1",
+            "outcome": "DELIVERED",
+        }
+        client = FramedSocket(ChunkSocket([encode_frame(delivered)]))
+        client.pending.extend((roster, accepted))
 
         self.assertEqual(
-            client.receive_matching("ACK_DELIVERED", "msg_id", "m1"),
-            ack,
+            client.receive_matching(
+                "DM_OUTCOME", "msg_id", "m1", outcome="DELIVERED"
+            ),
+            delivered,
         )
         self.assertEqual(client.receive(), roster)
+        self.assertEqual(client.receive(), accepted)
 
     def test_auth_failure_is_explicit(self):
         failure = {
@@ -46,6 +68,76 @@ class TestFramedSocket(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "authentication failed"):
             authenticate(client, "alice", "wrong password")
         self.assertEqual(len(client.sock.sent), 1)
+
+
+    def test_heartbeat_pings_are_answered_and_never_buffered(self):
+        ping = {"type": "PING", "ping_id": "ping-1"}
+        roster = {"type": "CLIENT_LIST", "clients": ["alice#1"]}
+        client = FramedSocket(ChunkSocket([encode_frame(ping) + encode_frame(roster)]))
+
+        self.assertEqual(client.receive(), roster)
+        self.assertEqual(
+            [FrameDecoder().feed(frame)[0] for frame in client.sock.sent],
+            [{"type": "PONG", "ping_id": "ping-1"}],
+        )
+        self.assertEqual(list(client.pending), [])
+
+    def test_matching_answers_pings_while_waiting_for_an_outcome(self):
+        pings = b"".join(
+            encode_frame({"type": "PING", "ping_id": f"ping-{n}"})
+            for n in range(3)
+        )
+        delivered = {
+            "type": "DM_OUTCOME", "msg_id": "m1", "outcome": "DELIVERED",
+        }
+        client = FramedSocket(ChunkSocket([pings, encode_frame(delivered)]))
+
+        self.assertEqual(
+            client.receive_matching(
+                "DM_OUTCOME", "msg_id", "m1", outcome="DELIVERED"
+            ),
+            delivered,
+        )
+        # Unanswered PINGs would otherwise accumulate in pending forever.
+        self.assertEqual(list(client.pending), [])
+        self.assertEqual(len(client.sock.sent), 3)
+
+    def test_benchmark_survives_a_server_that_is_actively_probing(self):
+        router = Router(
+            ClientRegistry(),
+            MessageStore(),
+            AllowAllAuthenticator(),
+            heartbeat_factory=make_heartbeat_factory(
+                interval=0.05, pong_deadline=0.15, resolution=0.02
+            ),
+        )
+        ready, stop = threading.Event(), threading.Event()
+        thread = threading.Thread(
+            target=serve_tcp,
+            args=("127.0.0.1", 0, router),
+            kwargs={"ready": ready, "stop": stop},
+            daemon=True,
+        )
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(stop.set)
+        self.assertTrue(ready.wait(5))
+
+        client = connect("127.0.0.1", ready.port, False, Path("unused"))
+        try:
+            client_id = authenticate(client, "bench", TEST_PASSWORD)
+            client.receive_matching("CLIENT_LIST")
+            for index in range(4):
+                # Outlives several heartbeat intervals without being evicted.
+                msg_id = f"bench-{index}"
+                client.send(make_dm_request(client_id, "ping", None, msg_id))
+                client.receive_matching(
+                    "DM_OUTCOME", "msg_id", msg_id, outcome="DELIVERED"
+                )
+                time.sleep(0.08)
+            self.assertEqual(router.registry.ids(), [client_id])
+        finally:
+            client.sock.close()
 
 
 class TestBenchmarkHelpers(unittest.TestCase):

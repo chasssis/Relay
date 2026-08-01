@@ -1,10 +1,4 @@
-"""WebSocket transport for browser clients.
-
-Uses the websockets library's *sync* (threaded) server so the whole
-app keeps one concurrency model — threads — instead of mixing in
-asyncio. Each WS text message carries one JSON protocol message; the
-WS layer already does frame delimiting, so no length prefix here.
-"""
+"""Threaded WebSocket transport for browser clients."""
 import json
 import logging
 import threading
@@ -12,7 +6,16 @@ import threading
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve
 
-from relay.protocol import MAX_FRAME, ProtocolError, validate
+from relay.heartbeat import DEFAULT_WRITE_DEADLINE, set_write_deadline
+from relay.protocol import (
+    CODE_PROTOCOL,
+    CODE_UNSUPPORTED_VERSION,
+    MAX_FRAME,
+    ProtocolError,
+    UnsupportedVersionError,
+    make_correlated_error,
+    validate_client_message,
+)
 from relay.registry import ClientSession
 from relay.router import Router
 
@@ -22,18 +25,16 @@ logger = logging.getLogger(__name__)
 
 class WSSession(ClientSession):
     def __init__(self, conn) -> None:
-        super().__init__()
+        super().__init__("ws")
         self._conn = conn
-        self._send_lock = threading.Lock()
         remote = getattr(conn, "remote_address", None)
         if isinstance(remote, tuple) and len(remote) >= 2:
             self.peer = f"{remote[0]}:{remote[1]}"
 
-    def send(self, msg: dict) -> None:
-        with self._send_lock:
-            self._conn.send(json.dumps(msg))
+    def _send_wire(self, message: dict) -> None:
+        self._conn.send(json.dumps(message, separators=(",", ":")))
 
-    def close(self) -> None:
+    def _close_wire(self) -> None:
         try:
             self._conn.close()
         except Exception:
@@ -43,22 +44,65 @@ class WSSession(ClientSession):
 def serve_ws(host: str, port: int, router: Router,
              ssl_context=None, ready: threading.Event | None = None,
              stop: threading.Event | None = None,
-             origins: list[str | None] | None = None) -> None:
+             origins: list[str | None] | None = None,
+             write_deadline: float = DEFAULT_WRITE_DEADLINE) -> None:
     """Blocking WebSocket accept loop (thread per connection internally)."""
 
     def handler(conn) -> None:
+        # websockets' sync send() has no timeout parameter (>=12,<15), so the
+        # bound goes on the underlying socket. A write that expires mid-frame
+        # leaves the library's framing state broken: the peer has received half
+        # a frame and no subsequent send on this connection can be coherent.
+        # It must therefore be fatal and evict the session. Do NOT "improve"
+        # this into a retry or a skip-and-continue — either one resumes a
+        # broken frame and corrupts the stream for that client.
+        set_write_deadline(conn.socket, write_deadline)
         session = WSSession(conn)
-        try:
-            for raw in conn:                      # iterates incoming messages
+
+        def handle_raw(raw) -> bool:
+            message = None
+            session.note_inbound()
+            try:
+                if not isinstance(raw, str):
+                    raise ProtocolError("WebSocket messages must be text")
+                message = json.loads(raw)
+                router.handle(session, validate_client_message(message))
+            except (json.JSONDecodeError, RecursionError, ProtocolError) as exc:
+                incompatible = isinstance(exc, UnsupportedVersionError)
+                code = CODE_UNSUPPORTED_VERSION if incompatible else CODE_PROTOCOL
                 try:
-                    if not isinstance(raw, str):
-                        raise ProtocolError("WebSocket messages must be text")
-                    msg = validate(json.loads(raw))
-                except (json.JSONDecodeError, ProtocolError, RecursionError) as e:
-                    session.send({"type": "ERROR", "code": "PROTOCOL",
-                                  "detail": str(e)})
-                    continue
-                router.handle(session, msg)
+                    session.send_server(make_correlated_error(
+                        message,
+                        code,
+                        str(exc),
+                        fatal=incompatible,
+                    ))
+                except (OSError, ProtocolError):
+                    return False
+                if incompatible:
+                    return False
+            return not session.closed_event.is_set()
+
+        try:
+            while (
+                not session.authenticated_event.is_set()
+                and not session.closed_event.is_set()
+            ):
+                remaining = router.auth_time_remaining(session)
+                if remaining <= 0:
+                    router.expire_auth(session)
+                    return
+                try:
+                    raw = conn.recv(timeout=remaining)
+                except TimeoutError:
+                    router.expire_auth(session)
+                    return
+                if not handle_raw(raw):
+                    return
+
+            for raw in conn:
+                if not handle_raw(raw):
+                    return
         except ConnectionClosed:
             pass
         except Exception:
@@ -66,6 +110,7 @@ def serve_ws(host: str, port: int, router: Router,
             raise
         finally:
             router.disconnect(session)
+            session.close()
 
     with serve(handler, host, port, ssl=ssl_context, origins=origins,
                max_size=MAX_FRAME) as server:

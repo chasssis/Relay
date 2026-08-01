@@ -7,8 +7,29 @@ import time
 import unittest
 from unittest.mock import patch
 
-from client import CONNECT_TIMEOUT, ClientSession, _connect, _read_input
-from relay.protocol import encode_frame
+import client
+from client import (
+    CONNECT_TIMEOUT,
+    MAX_PROTOCOL_FAILURES,
+    MAX_RECONNECT_ATTEMPTS,
+    RECONNECT_DELAYS,
+    STABLE_ONLINE_SECONDS,
+    ClientController,
+    ClientSession,
+    OutgoingHistory,
+    ReconnectPolicy,
+    _connect,
+    _read_input,
+)
+from relay.protocol import (
+    FrameDecoder,
+    encode_frame,
+    make_auth_request,
+    make_dm_outcome,
+    make_dm_request,
+    make_exit_request,
+    stamp_server_message,
+)
 
 
 class RecordingSocket:
@@ -39,8 +60,8 @@ class TestClientSession(unittest.TestCase):
         sock = RecordingSocket()
         session = ClientSession(sock)
         messages = [
-            {"type": "AUTH", "username": "alice", "password": "password"},
-            {"type": "EXIT"},
+            make_auth_request("alice", "password"),
+            make_exit_request(),
         ]
         threads = [threading.Thread(target=session.send, args=(message,))
                    for message in messages]
@@ -89,13 +110,14 @@ class TestClientSession(unittest.TestCase):
 
     def test_receipt_includes_id_target_and_body(self):
         session = ClientSession(RecordingSocket())
-        outgoing = {"type": "DM", "id": "m-1", "from": "",
-                    "to": "Bob#1234", "body": "hello", "reply_to": None}
+        outgoing = make_dm_request(
+            "Bob#1234", "hello", message_id="m-1"
+        )
         session.send(outgoing)
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            session.display({"type": "ACK_DELIVERED", "msg_id": "m-1"})
+            session.display(make_dm_outcome("m-1", "DELIVERED"))
 
         rendered = output.getvalue()
         self.assertIn("[✓] delivered", rendered)
@@ -103,17 +125,75 @@ class TestClientSession(unittest.TestCase):
         self.assertIn("Bob#1234", rendered)
         self.assertIn("hello", rendered)
 
+    def test_failed_outcome_includes_correlated_code_and_detail(self):
+        session = ClientSession(RecordingSocket())
+        session.send(make_dm_request(
+            "Bob#1234", "hello", message_id="m-1"
+        ))
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            session.display(make_dm_outcome(
+                "m-1",
+                "FAILED",
+                code="DELIVERY_FAILED",
+                detail="recipient transport write failed",
+                retryable=True,
+            ))
+
+        rendered = output.getvalue()
+        self.assertIn("failed", rendered)
+        self.assertIn("DELIVERY_FAILED", rendered)
+        self.assertIn("recipient transport write failed", rendered)
+        self.assertIn("m-1", rendered)
+
+    def test_duplicate_failure_cannot_downgrade_delivered_or_read(self):
+        for established in ("DELIVERED", "READ"):
+            with self.subTest(established=established):
+                session = ClientSession(RecordingSocket())
+                session.send(make_dm_request(
+                    "Bob#1234", "hello", message_id="m-1"
+                ))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    session.display(make_dm_outcome("m-1", "ACCEPTED"))
+                    session.display(make_dm_outcome("m-1", "DELIVERED"))
+                    if established == "READ":
+                        session.display(make_dm_outcome("m-1", "READ"))
+                session.send(make_dm_request(
+                    "Bob#1234", "replacement", message_id="m-1"
+                ))
+
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    session.display(make_dm_outcome(
+                        "m-1",
+                        "FAILED",
+                        code="DUPLICATE_MESSAGE_ID",
+                        detail="message id already exists",
+                        retryable=False,
+                    ))
+
+                self.assertEqual(
+                    session.history.get("m-1")["outcome"],
+                    established,
+                )
+                self.assertIn(
+                    f"message m-1 remains {established.lower()}",
+                    output.getvalue(),
+                )
+
     def test_receipt_rendering_is_safe_on_cp1252_stdout(self):
         session = ClientSession(RecordingSocket())
-        outgoing = {"type": "DM", "id": "m-1", "from": "",
-                    "to": "Bob#1234", "body": "hello", "reply_to": None}
+        outgoing = make_dm_request(
+            "Bob#1234", "hello", message_id="m-1"
+        )
         session.send(outgoing)
         raw = io.BytesIO()
         stdout = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
 
         with patch("sys.stdout", stdout):
-            session.display({"type": "ACK_DELIVERED", "msg_id": "m-1"})
-            session.display({"type": "ACK_READ", "msg_id": "m-1"})
+            session.display(make_dm_outcome("m-1", "DELIVERED"))
+            session.display(make_dm_outcome("m-1", "READ"))
             stdout.flush()
 
         rendered = raw.getvalue().decode("cp1252")
@@ -154,14 +234,9 @@ class TestClientSession(unittest.TestCase):
     def test_reply_to_own_outgoing_message_labels_author_as_you(self):
         session = ClientSession(RecordingSocket())
         session.identity = "Alice#5678"
-        session.send({
-            "type": "DM",
-            "id": "mine-1",
-            "from": session.identity,
-            "to": "Bob#1234",
-            "body": "outgoing",
-            "reply_to": None,
-        })
+        session.send(make_dm_request(
+            "Bob#1234", "outgoing", message_id="mine-1"
+        ))
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -188,6 +263,59 @@ class TestClientSession(unittest.TestCase):
         self.assertTrue(session.auth_complete.is_set())
         self.assertIn("protocol error", output.getvalue().lower())
 
+    def test_server_sequence_gap_is_a_protocol_failure(self):
+        first = stamp_server_message(
+            {"type": "AUTH_SUCCESS", "id": "Alice#1234"}, 1
+        )
+        gap = stamp_server_message(
+            {
+                "type": "CLIENT_LIST",
+                "clients": ["Alice#1234"],
+                "roster_version": 1,
+            },
+            3,
+        )
+        incoming = encode_frame(first) + encode_frame(gap)
+        session = ClientSession(RecordingSocket([incoming]))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            session.receive_loop()
+
+        self.assertTrue(session.stop_event.is_set())
+        self.assertIn("sequence gap", output.getvalue())
+
+    def test_ping_is_answered_on_the_receiver_path_without_user_input(self):
+        auth = stamp_server_message({"type": "AUTH_SUCCESS", "id": "A#1"}, 1)
+        ping = stamp_server_message({"type": "PING", "ping_id": "ping-42"}, 2)
+        sock = RecordingSocket([encode_frame(auth) + encode_frame(ping)])
+        session = ClientSession(sock)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            session.receive_loop()
+
+        replies = [FrameDecoder().feed(frame)[0] for frame in sock.sent]
+        self.assertEqual(replies, [{"type": "PONG", "ping_id": "ping-42"}])
+        # A heartbeat is not chat: nothing is printed and no state advances.
+        self.assertEqual(session.command_context(), {})
+
+    def test_unsolicited_ping_ids_are_echoed_exactly(self):
+        pings = b"".join(
+            encode_frame(stamp_server_message(
+                {"type": "PING", "ping_id": ping_id}, sequence
+            ))
+            for sequence, ping_id in enumerate(("first-id", "second-id"), start=1)
+        )
+        sock = RecordingSocket([pings])
+        session = ClientSession(sock)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            session.receive_loop()
+
+        replies = [FrameDecoder().feed(frame)[0] for frame in sock.sent]
+        self.assertEqual(
+            [reply["ping_id"] for reply in replies], ["first-id", "second-id"]
+        )
+
     def test_eof_during_authentication_releases_waiter_immediately(self):
         session = ClientSession(RecordingSocket([b""]))
         with contextlib.redirect_stdout(io.StringIO()):
@@ -195,6 +323,413 @@ class TestClientSession(unittest.TestCase):
 
         self.assertTrue(session.auth_complete.is_set())
         self.assertFalse(session.authenticated.is_set())
+
+
+class TestReconnectPolicy(unittest.TestCase):
+    def policy(self, random_source=lambda: 0.5, clock=None):
+        state = {"now": 0.0}
+        return ReconnectPolicy(
+            random_source=random_source,
+            clock=clock or (lambda: state["now"]),
+        ), state
+
+    def test_backoff_sequence_matches_the_shared_policy(self):
+        policy, _ = self.policy()  # random 0.5 -> no jitter offset
+
+        delays = [policy.next_delay() for _ in range(MAX_RECONNECT_ATTEMPTS)]
+
+        self.assertEqual(delays, list(RECONNECT_DELAYS))
+        self.assertEqual(RECONNECT_DELAYS,
+                         (0.5, 1.0, 2.0, 4.0, 8.0, 10.0, 10.0, 10.0))
+
+    def test_jitter_stays_within_twenty_percent(self):
+        for source, direction in ((lambda: 0.0, -1), (lambda: 1.0, 1)):
+            with self.subTest(direction=direction):
+                policy, _ = self.policy(random_source=source)
+                for base in RECONNECT_DELAYS:
+                    delay = policy.next_delay()
+                    self.assertAlmostEqual(delay, base * (1 + direction * 0.2))
+
+    def test_budget_is_capped_at_eight_attempts(self):
+        policy, _ = self.policy()
+        for _ in range(MAX_RECONNECT_ATTEMPTS):
+            self.assertIsNotNone(policy.next_delay())
+
+        self.assertTrue(policy.exhausted)
+        self.assertIsNone(policy.next_delay())
+        self.assertIsNone(policy.next_delay())
+
+    def test_budget_resets_only_after_thirty_stable_seconds(self):
+        policy, state = self.policy()
+        policy.next_delay()
+        policy.next_delay()
+
+        policy.note_online()
+        state["now"] = 29.9
+        policy.note_offline()
+        self.assertEqual(policy.attempts, 2, "a brief connection must not reset")
+
+        policy.note_online()
+        state["now"] = 29.9 + STABLE_ONLINE_SECONDS
+        policy.note_offline()
+        self.assertEqual(policy.attempts, 0)
+
+    def test_manual_reset_restores_the_full_budget(self):
+        policy, _ = self.policy()
+        for _ in range(MAX_RECONNECT_ATTEMPTS):
+            policy.next_delay()
+
+        policy.reset()
+
+        self.assertFalse(policy.exhausted)
+        self.assertAlmostEqual(policy.next_delay(), RECONNECT_DELAYS[0])
+
+    def test_invalid_configuration_is_rejected(self):
+        with self.assertRaises(ValueError):
+            ReconnectPolicy(delays=())
+        for jitter in (-0.1, 1.0, 2.0):
+            with self.assertRaises(ValueError):
+                ReconnectPolicy(jitter=jitter)
+
+
+class TestOutgoingHistory(unittest.TestCase):
+    def history_with(self, *bodies):
+        history = OutgoingHistory()
+        for index, body in enumerate(bodies, start=1):
+            history.add(make_dm_request("Bob#1234", body, message_id=f"m-{index}"))
+        return history
+
+    def test_records_are_numbered_in_send_order(self):
+        history = self.history_with("first", "second")
+
+        self.assertEqual(history.by_number(1)["id"], "m-1")
+        self.assertEqual(history.by_number(2)["body"], "second")
+        self.assertIsNone(history.by_number(3))
+
+    def test_lost_connection_makes_in_flight_messages_unknown(self):
+        history = self.history_with("a", "b", "c", "d")
+        history.apply("m-2", "ACCEPTED")
+        history.apply("m-3", "DELIVERED")
+        history.apply("m-4", "FAILED")
+
+        changed = history.mark_unknown()
+
+        self.assertEqual({record["id"] for record in changed}, {"m-1", "m-2"})
+        self.assertEqual(history.get("m-1")["outcome"], "UNKNOWN")
+        self.assertEqual(history.get("m-2")["outcome"], "UNKNOWN")
+        # Terminal states are evidence and must survive the connection.
+        self.assertEqual(history.get("m-3")["outcome"], "DELIVERED")
+        self.assertEqual(history.get("m-4")["outcome"], "FAILED")
+
+    def test_unknown_is_terminal_and_cannot_be_revived_by_a_late_outcome(self):
+        history = self.history_with("a")
+        history.mark_unknown()
+
+        record, previous = history.apply("m-1", "DELIVERED")
+
+        self.assertIsNone(previous, "a late outcome must not revive UNKNOWN")
+        self.assertEqual(record["outcome"], "UNKNOWN")
+
+    def test_a_failed_send_is_not_left_in_history(self):
+        history = self.history_with("a")
+        history.discard("m-1")
+
+        self.assertIsNone(history.get("m-1"))
+        self.assertIsNone(history.by_number(1))
+
+
+class FakeSocket:
+    """Socket double whose reads are scripted and writes are captured."""
+
+    def __init__(self, incoming=()):
+        self.incoming = list(incoming)
+        self.sent = []
+        self.closed = False
+
+    def sendall(self, data):
+        self.sent.append(data)
+
+    def recv(self, _size):
+        if self.incoming:
+            return self.incoming.pop(0)
+        time.sleep(0.01)
+        return b""
+
+    def shutdown(self, _how):
+        pass
+
+    def close(self):
+        self.closed = True
+
+    def messages(self):
+        decoder = FrameDecoder()
+        out = []
+        for frame in self.sent:
+            out.extend(decoder.feed(frame))
+        return out
+
+
+def auth_frames(identity="Alice#1", start=1):
+    """Frames a server sends to bring one connection generation online."""
+    success = stamp_server_message({"type": "AUTH_SUCCESS", "id": identity}, start)
+    roster = stamp_server_message(
+        {"type": "CLIENT_LIST", "clients": [identity], "roster_version": 1},
+        start + 1,
+    )
+    return encode_frame(success) + encode_frame(roster)
+
+
+class TestClientController(unittest.TestCase):
+    def controller(self, sockets, stop_when_empty=True, **kwargs):
+        produced = []
+        holder = {}
+
+        def connect(host, port, use_tls, cafile):
+            if not sockets:
+                if stop_when_empty:
+                    # End the process instead of backing off forever; the
+                    # backoff itself is covered by TestReconnectPolicy.
+                    holder["controller"].shutdown.set()
+                raise OSError("no more connections")
+            sock = sockets.pop(0)
+            produced.append(sock)
+            return sock
+
+        kwargs.setdefault("policy", ReconnectPolicy(
+            delays=(0.01,) * MAX_RECONNECT_ATTEMPTS, jitter=0.0
+        ))
+        controller = ClientController(
+            "127.0.0.1", 12000, "alice", "password",
+            use_tls=False, connect=connect, **kwargs,
+        )
+        holder["controller"] = controller
+        return controller, produced
+
+    def run_controller(self, controller, timeout=10):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            thread = threading.Thread(target=controller.run, daemon=True)
+            thread.start()
+            thread.join(timeout)
+        self.assertFalse(thread.is_alive(), "controller did not finish")
+        return output.getvalue()
+
+    def test_one_input_thread_is_shared_across_reconnects(self):
+        sockets = [FakeSocket([auth_frames()]) for _ in range(3)]
+        controller, produced = self.controller(sockets)
+
+        with patch("client._read_input") as reader:
+            self.run_controller(controller)
+
+        self.assertEqual(reader.call_count, 1, "a reconnect started a second reader")
+        # Three connections were actually made, so the reader really did span
+        # multiple generations rather than the loop exiting early.
+        self.assertEqual(len(produced), 3)
+        self.assertGreater(controller.generations, 1)
+
+    def test_each_generation_gets_a_fresh_sequence_and_identity(self):
+        sockets = [
+            FakeSocket([auth_frames("Alice#1")]),
+            FakeSocket([auth_frames("Alice#2")]),
+        ]
+        identities = []
+        controller, _ = self.controller(sockets)
+        original = client.ClientSession.display
+
+        def record(session, msg):
+            if msg["type"] == "AUTH_SUCCESS":
+                identities.append((msg["id"], msg["server_seq"]))
+            return original(session, msg)
+
+        with patch("client._read_input"), \
+                patch.object(client.ClientSession, "display", record):
+            self.run_controller(controller)
+
+        self.assertEqual([identity for identity, _ in identities],
+                         ["Alice#1", "Alice#2"])
+        # Every generation accepts its first server message only as sequence 1,
+        # so a reconnect resets the expected sequence rather than continuing.
+        self.assertEqual({sequence for _, sequence in identities}, {1})
+
+    def test_in_flight_messages_become_unknown_and_are_not_resent(self):
+        sockets = [FakeSocket([auth_frames()]), FakeSocket([auth_frames()])]
+        history = OutgoingHistory()
+        controller, produced = self.controller(sockets, history=history)
+        history.add(make_dm_request("Bob#1234", "in flight", message_id="m-1"))
+
+        with patch("client._read_input"):
+            rendered = self.run_controller(controller)
+
+        self.assertEqual(history.get("m-1")["outcome"], "UNKNOWN")
+        self.assertIn("unknown", rendered.lower())
+        # No generation may put the original message back on the wire.
+        for sock in produced:
+            for message in sock.messages():
+                self.assertNotEqual(message.get("id"), "m-1")
+
+    def test_fatal_auth_failure_stops_instead_of_reconnecting(self):
+        failure = stamp_server_message({
+            "type": "ERROR", "code": "AUTH_FAILED",
+            "detail": "authentication failed", "request_type": "AUTH",
+            "request_id": "r-1", "fatal": True,
+        }, 1)
+        sockets = [FakeSocket([encode_frame(failure)]),
+                   FakeSocket([auth_frames()])]
+        controller, produced = self.controller(sockets)
+
+        with patch("client._read_input"):
+            rendered = self.run_controller(controller)
+
+        self.assertEqual(len(produced), 1, "bad credentials must not be retried")
+        self.assertIn("not retrying", rendered)
+
+    def test_retryable_server_errors_do_reconnect(self):
+        for code in ("AUTH_TIMEOUT", "SERVER_FULL"):
+            with self.subTest(code=code):
+                error = stamp_server_message({
+                    "type": "ERROR", "code": code, "detail": "try again",
+                    "request_type": "AUTH", "request_id": "r-1", "fatal": True,
+                }, 1)
+                sockets = [FakeSocket([encode_frame(error)]),
+                           FakeSocket([auth_frames()])]
+                controller, produced = self.controller(sockets)
+
+                with patch("client._read_input"):
+                    self.run_controller(controller)
+
+                self.assertGreaterEqual(len(produced), 2)
+
+    def test_repeated_protocol_violations_stop_reconnecting(self):
+        # A scalar frame decodes but fails message validation.
+        malformed = struct.pack(">I", 2) + b"[]"
+        sockets = [FakeSocket([malformed]) for _ in range(5)]
+        controller, produced = self.controller(sockets, stop_when_empty=False)
+
+        with patch("client._read_input"):
+            rendered = self.run_controller(controller)
+
+        # One retry, then the server is judged broken rather than unlucky.
+        self.assertEqual(len(produced), MAX_PROTOCOL_FAILURES)
+        self.assertIn("repeatedly violated the protocol", rendered)
+
+    def test_a_stable_session_forgives_an_earlier_protocol_violation(self):
+        malformed = struct.pack(">I", 2) + b"[]"
+        sockets = [
+            FakeSocket([malformed]),
+            FakeSocket([auth_frames()]),   # healthy generation resets the count
+            FakeSocket([malformed]),
+            FakeSocket([auth_frames()]),
+        ]
+        controller, produced = self.controller(sockets)
+
+        with patch("client._read_input"):
+            self.run_controller(controller)
+
+        self.assertEqual(len(produced), 4)
+
+    def test_credentials_are_dropped_when_the_process_stops(self):
+        sockets = [FakeSocket([auth_frames()])]
+        controller, _ = self.controller(sockets, reconnect=False)
+
+        with patch("client._read_input"):
+            self.run_controller(controller)
+
+        self.assertIsNone(controller._password)
+
+    def test_giving_up_waits_for_manual_reconnect(self):
+        controller, produced = self.controller([], stop_when_empty=False)
+        controller.lines.put(".exit")
+
+        with patch("client._read_input"):
+            rendered = self.run_controller(controller)
+
+        self.assertIn(f"gave up after {MAX_RECONNECT_ATTEMPTS} attempts",
+                      rendered)
+        self.assertTrue(controller.policy.exhausted)
+
+
+class TestExplicitRetry(unittest.TestCase):
+    def setUp(self):
+        self.history = OutgoingHistory()
+        self.controller = ClientController(
+            "127.0.0.1", 12000, "alice", "password", history=self.history,
+        )
+        self.sock = FakeSocket()
+        self.session = ClientSession(self.sock, self.history)
+        self.session.identity = "Alice#1"
+        self.session._clients[:] = ["Alice#1", "Bob#1234"]
+
+    def retry(self, number):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.controller._retry(number, self.session)
+        return output.getvalue()
+
+    def sent_dms(self):
+        return [m for m in self.sock.messages() if m["type"] == "DM"]
+
+    def test_retry_creates_a_new_message_id(self):
+        self.history.add(make_dm_request("Bob#1234", "hello", message_id="m-1"))
+        self.history.mark_unknown()
+
+        self.retry(1)
+
+        sent = self.sent_dms()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["body"], "hello")
+        self.assertEqual(sent[0]["to"], "Bob#1234")
+        self.assertNotEqual(sent[0]["id"], "m-1")
+        # The original record keeps its own evidence.
+        self.assertEqual(self.history.get("m-1")["outcome"], "UNKNOWN")
+
+    def test_failed_messages_are_retryable(self):
+        self.history.add(make_dm_request("Bob#1234", "hi", message_id="m-1"))
+        self.history.apply("m-1", "FAILED")
+
+        self.retry(1)
+
+        self.assertEqual(len(self.sent_dms()), 1)
+
+    def test_stale_recipient_refuses_automatic_targeting(self):
+        self.history.add(make_dm_request("Gone#9999", "hello", message_id="m-1"))
+        self.history.mark_unknown()
+
+        rendered = self.retry(1)
+
+        self.assertEqual(self.sent_dms(), [])
+        self.assertIn("Gone#9999 is not connected", rendered)
+        self.assertIn("hello", rendered, "the body must be recoverable")
+
+    def test_settled_messages_cannot_be_retried(self):
+        for outcome in ("PENDING", "ACCEPTED", "DELIVERED", "READ"):
+            with self.subTest(outcome=outcome):
+                history = OutgoingHistory()
+                controller = ClientController(
+                    "127.0.0.1", 12000, "alice", "password", history=history,
+                )
+                sock = FakeSocket()
+                session = ClientSession(sock, history)
+                session._clients[:] = ["Bob#1234"]
+                history.add(make_dm_request(
+                    "Bob#1234", "hello", message_id="m-1"
+                ))
+                for step in ("ACCEPTED", "DELIVERED", "READ"):
+                    history.apply("m-1", step)
+                    if step == outcome:
+                        break
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    controller._retry(1, session)
+
+                self.assertEqual(
+                    [m for m in sock.messages() if m["type"] == "DM"], []
+                )
+
+    def test_unknown_number_is_reported(self):
+        rendered = self.retry(42)
+
+        self.assertIn("no outgoing message [42]", rendered)
+        self.assertEqual(self.sent_dms(), [])
 
 
 class TestConnect(unittest.TestCase):

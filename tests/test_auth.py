@@ -147,6 +147,35 @@ class TestAuthenticator(unittest.TestCase):
         self.assertFalse(decision.ok)
         self.assertEqual(self.events[-1][0], "auth_locked")
 
+    def test_audit_callbacks_run_outside_authenticator_lock(self):
+        holder = {}
+        events = []
+
+        def audit(event, username, peer):
+            lock = holder["authenticator"]._lock
+            acquired = lock.acquire(blocking=False)
+            self.assertTrue(acquired, f"audit for {event} ran under auth lock")
+            lock.release()
+            events.append(event)
+
+        authenticator = Authenticator(
+            PasswordStore.from_passwords({
+                "alice": "correct horse battery staple",
+            }),
+            max_failures=1,
+            lockout_seconds=10,
+            clock=self.clock,
+            audit=audit,
+        )
+        holder["authenticator"] = authenticator
+
+        authenticator.authenticate("alice", "wrong password")
+        authenticator.authenticate("alice", "correct horse battery staple")
+        self.clock.now += 11
+        authenticator.authenticate("alice", "correct horse battery staple")
+
+        self.assertEqual(events, ["auth_lockout", "auth_locked", "auth_success"])
+
 
 class TestJsonAuditLog(unittest.TestCase):
     def test_log_is_structured_and_excludes_credentials(self):

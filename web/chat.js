@@ -1,5 +1,11 @@
 // relay web client — plain JS, no framework, no build step.
 // Speaks the same JSON protocol as the terminal client, over WebSocket.
+//
+// A connection generation owns one socket, the identity it was assigned, the
+// roster, and the expected server sequence. The page owns the credentials, the
+// reconnect budget, and the message history, all of which outlive a generation.
+// A reconnect authenticates a fresh connection and receives a NEW identity, so
+// myId and peer ids can change; messages are never resent automatically.
 "use strict";
 
 let ws = null;
@@ -8,10 +14,51 @@ let activePeer = null;              // client id we're chatting with
 let replyTo = null;                 // {peerId, msgId, body} for a scoped reply
 let knownClients = [];
 const history = {};                 // peerId -> [{...msg, mine, el}]
-const byMsgId = {};                 // msgId -> history entry (for ticks/quotes)
+const byMsgId = {};                 // msgId -> history entry (for outcomes/quotes)
 const unreadByPeer = new Map();      // peerId -> Set of visibly unread msg ids
 const acknowledgedReadIds = new Set();
 let joinFailure = null;
+let expectedServerSeq = 1;
+const protocolVersion = 3;
+
+// Credentials live only in page memory: never local/session storage, never a
+// URL, never logged, never sent anywhere but the AUTH message itself.
+let credentials = null;
+
+// Shared with the terminal client; see docs/architecture.md.
+const RECONNECT_DELAYS = [500, 1000, 2000, 4000, 8000, 10000, 10000, 10000];
+const RECONNECT_JITTER = 0.2;
+const MAX_RECONNECT_ATTEMPTS = RECONNECT_DELAYS.length;
+const STABLE_ONLINE_MS = 30000;
+// A new connection would fail the same way, so these are never retried.
+const FATAL_CODES = new Set(["AUTH_FAILED", "UNSUPPORTED_VERSION"]);
+const MAX_PROTOCOL_FAILURES = 2;
+
+let reconnectAttempts = 0;
+let onlineSince = null;
+let reconnectTimer = null;
+let countdownTimer = null;
+let protocolFailures = 0;
+
+const outcomeTransitions = {
+  PENDING: new Set(["ACCEPTED", "DELIVERED", "READ", "FAILED", "UNKNOWN"]),
+  ACCEPTED: new Set(["DELIVERED", "READ", "FAILED", "UNKNOWN"]),
+  DELIVERED: new Set(["READ"]),
+  READ: new Set(),
+  FAILED: new Set(),
+  // Client-local and terminal: an explicit retry creates a new message id.
+  UNKNOWN: new Set(),
+};
+// Text labels, not colour or ticks alone.
+const outcomeLabels = {
+  PENDING: "pending",
+  ACCEPTED: "accepted",
+  DELIVERED: "✓ delivered",
+  READ: "✓✓ read",
+  FAILED: "✕ failed",
+  UNKNOWN: "? unknown",
+};
+const RETRYABLE_OUTCOMES = new Set(["FAILED", "UNKNOWN"]);
 
 const $ = (id) => document.getElementById(id);
 $("server").value = `wss://${location.hostname || "127.0.0.1"}:12001`;
@@ -23,55 +70,168 @@ $("join-form").addEventListener("submit", (event) => {
   const password = $("password").value;
   if (!username) { showJoinError("enter a username"); return; }
   if (!password) { showJoinError("enter a password"); return; }
-  const connectButton = $("connect");
   joinFailure = null;
-  connectButton.disabled = true;
-  connectButton.textContent = "connecting ...";
+  $("connect").disabled = true;
+  $("connect").textContent = "connecting ...";
   $("join-error").hidden = true;
+  credentials = { username, password };
+  // Clear the field the moment the value is captured.
+  $("password").value = "";
+  reconnectAttempts = 0;
+  protocolFailures = 0;
+  openConnection();
+});
+
+// One generation: a fresh socket, a fresh sequence, a fresh identity.
+function openConnection() {
+  cancelReconnectTimers();
+  expectedServerSeq = 1;
+  let serverProtocolFailed = false;
+  let settled = false;              // dedupe close/error into one outcome
   let socket;
-  let authRequest = { type: "AUTH", username, password };
+  setStatus(myId === null ? "connecting" : "reconnecting");
   try {
     socket = new WebSocket($("server").value.trim());
     ws = socket;
+  } catch (e) {
+    resetJoinButton();
+    finishGeneration(true, String(e.message || e));
+    return;
   }
-  catch (e) { resetJoinButton(); showJoinError(String(e.message || e)); return; }
+
+  // One physical failure must produce exactly one status line and one event.
+  const settle = (retryable, text) => {
+    if (socket !== ws || settled) return;
+    settled = true;
+    finishGeneration(retryable, text);
+  };
+
   socket.addEventListener("open", () => {
     if (socket !== ws) return;
-    send(authRequest);
-    authRequest = null;
-    $("password").value = "";
+    setStatus("authenticating");
+    send({
+      type: "AUTH",
+      protocol_version: protocolVersion,
+      request_id: makeRequestId(),
+      username: credentials.username,
+      password: credentials.password,
+    });
   });
   socket.addEventListener("message", (ev) => {
-    if (socket !== ws) return;
+    if (socket !== ws || serverProtocolFailed) return;
     try { onMessage(JSON.parse(ev.data)); }
     catch (error) {
       const text = `invalid server message: ${error.message || error}`;
+      serverProtocolFailed = true;
+      protocolFailures += 1;
       if (myId === null) {
         failJoin(text);
-        if (ws?.readyState === WebSocket.OPEN) ws.close();
       } else {
         sysLine(text);
       }
+      if (ws?.readyState === WebSocket.OPEN) socket.close();
+      // Repeated server-protocol violations are not worth reconnecting into.
+      settle(protocolFailures < MAX_PROTOCOL_FAILURES, text);
     }
   });
   socket.addEventListener("close", () => {
     if (socket !== ws) return;
-    if (myId === null) {
-      resetJoinButton();
-      if (joinFailure === null) showJoinError("connection closed before joining");
-      return;
-    }
-    showConnectionProblem("connection closed — reconnect to send messages");
+    settle(true, myId === null && joinFailure === null
+      ? "connection closed before joining"
+      : "connection closed");
   });
   socket.addEventListener("error", () => {
     if (socket !== ws) return;
-    if (myId === null) {
-      failJoin("connection failed — is the server running? (wss needs the cert accepted: open the https URL once)");
-    } else {
-      showConnectionProblem("connection failed — reconnect to send messages");
-    }
+    settle(true, myId === null
+      ? "connection failed — is the server running? (wss needs the cert accepted: open the https URL once)"
+      : "connection failed");
   });
+}
+
+// Everything that must happen exactly once when a generation ends.
+function finishGeneration(retryable, text) {
+  const wasOnline = myId !== null;
+  if (onlineSince !== null && Date.now() - onlineSince >= STABLE_ONLINE_MS) {
+    reconnectAttempts = 0;          // only a stable session refreshes the budget
+  }
+  onlineSince = null;
+  markInFlightUnknown();
+  disableComposing();
+  if (wasOnline) {
+    sysLine(text);
+    // The identity and every peer id were connection-scoped and are now
+    // meaningless. Empty the sidebar, but keep the conversation rendered: the
+    // page history is the user's only evidence of what happened.
+    myId = null;
+    knownClients = [];
+    $("clients").replaceChildren();
+  } else if (joinFailure === null) {
+    showJoinError(text);
+  }
+  if (!retryable || credentials === null) {
+    resetJoinButton();
+    setStatus("offline", text);
+    forgetCredentials();
+    return;
+  }
+  scheduleReconnect();
+}
+
+function scheduleReconnect() {
+  if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+    setStatus("gave-up");
+    $("reconnect").hidden = false;
+    resetJoinButton();
+    return;
+  }
+  const base = RECONNECT_DELAYS[reconnectAttempts];
+  reconnectAttempts += 1;
+  // Symmetric +/- jitter so many tabs do not reconnect in lockstep.
+  const delay = base * (1 + (Math.random() * 2 - 1) * RECONNECT_JITTER);
+  let remaining = Math.max(1, Math.round(delay / 1000));
+  setStatus("reconnecting-in", remaining);
+  countdownTimer = setInterval(() => {
+    remaining -= 1;
+    if (remaining > 0) setStatus("reconnecting-in", remaining);
+  }, 1000);
+  reconnectTimer = setTimeout(openConnection, delay);
+}
+
+function cancelReconnectTimers() {
+  if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  if (countdownTimer !== null) { clearInterval(countdownTimer); countdownTimer = null; }
+  $("reconnect").hidden = true;
+}
+
+$("reconnect").addEventListener("click", () => {
+  if (credentials === null) { location.reload(); return; }
+  reconnectAttempts = 0;
+  protocolFailures = 0;
+  openConnection();
 });
+
+function forgetCredentials() {
+  // Dropping the reference is the most a page can do; it cannot scrub memory.
+  credentials = null;
+}
+
+function setStatus(state, detail) {
+  const labels = {
+    "connecting": "connecting ...",
+    "reconnecting": "reconnecting ...",
+    "authenticating": "authenticating ...",
+    "online": "online",
+    "offline": "offline",
+    "gave-up": `gave up after ${MAX_RECONNECT_ATTEMPTS} attempts`,
+    "reconnecting-in":
+      `reconnecting in ${detail}s (attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`,
+  };
+  const signal = $("signal");
+  signal.textContent = `relay::signal [${labels[state] || state}]`;
+  signal.classList.toggle("error", state === "offline" || state === "gave-up");
+  signal.setAttribute("data-state", state);
+}
+
 function showJoinError(text) { const e = $("join-error"); e.textContent = "! " + text; e.hidden = false; }
 function resetJoinButton() {
   const button = $("connect");
@@ -81,13 +241,30 @@ function resetJoinButton() {
 
 // ---- protocol handling ----------------------------------------------------
 function onMessage(msg) {
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+    throw new Error("server message must be an object");
+  }
+  if (typeof msg.server_time !== "string" || !msg.server_time.endsWith("Z")) {
+    throw new Error("server message has invalid server_time");
+  }
+  if (!Number.isInteger(msg.server_seq) || msg.server_seq !== expectedServerSeq) {
+    throw new Error(`server sequence gap: expected ${expectedServerSeq}`);
+  }
+  expectedServerSeq += 1;
   switch (msg.type) {
     case "AUTH_SUCCESS":
       myId = msg.id;
+      protocolFailures = 0;
+      // The attempt budget is NOT refreshed here: authenticating proves the
+      // server is up, not that the connection is stable. Only 30 seconds
+      // continuously online refreshes it, in finishGeneration().
+      onlineSince = Date.now();
       $("me").textContent = myId;
       $("join").hidden = true;
       $("app").hidden = false;
       $("chat").focus();
+      enableComposing();
+      setStatus("online");
       break;
     case "AUTH_FAILED":
       failJoin(`${msg.code}: ${msg.detail}`);
@@ -100,8 +277,9 @@ function onMessage(msg) {
       recordMessage(msg.from, { ...msg, mine: false });
       queueReadReceipt(msg.from, msg.id);
       break;
-    case "ACK_DELIVERED": setTicks(msg.msg_id, "✓"); break;
-    case "ACK_READ":      setTicks(msg.msg_id, "✓✓"); break;
+    case "DM_OUTCOME": setOutcome(msg); break;
+    // Answered on the receiver path so liveness never waits for user input.
+    case "PING": send({ type: "PONG", ping_id: msg.ping_id }); break;
     case "ERROR":
       if (myId === null) {
         failJoin(`${msg.code}: ${msg.detail}`);
@@ -133,15 +311,34 @@ function failJoin(text) {
   joinFailure = text;
   resetJoinButton();
   showJoinError(text);
+  if (FATAL_CODES.has(String(text).split(":")[0])) forgetCredentials();
 }
 
 function showConnectionProblem(text) {
   if (myId === null) { failJoin(text); return; }
-  $("signal").textContent = "relay::signal [offline]";
-  $("signal").classList.add("error");
+  setStatus("offline", text);
+  disableComposing();
+  sysLine(text);
+}
+
+function disableComposing() {
   $("input").disabled = true;
   $("composer").querySelector("button").disabled = true;
-  sysLine(text);
+}
+
+function enableComposing() {
+  $("input").disabled = false;
+  $("composer").querySelector("button").disabled = false;
+}
+
+// A lost connection makes every in-flight DM indeterminate. It is never resent.
+function markInFlightUnknown() {
+  for (const entry of Object.values(byMsgId)) {
+    if (entry.mine && outcomeTransitions[entry.outcome]?.has("UNKNOWN")) {
+      entry.outcome = "UNKNOWN";
+      paintOutcome(entry);
+    }
+  }
 }
 
 // Read means rendered in the selected conversation while the page is visible.
@@ -157,7 +354,7 @@ function flushReadReceipts(peerId) {
   const pending = unreadByPeer.get(peerId);
   if (!pending) return;
   for (const msgId of [...pending]) {
-    if (!send({ type: "ACK_READ", msg_id: msgId })) break;
+    if (!send({ type: "ACK_READ", request_id: makeRequestId(), msg_id: msgId })) break;
     pending.delete(msgId);
     acknowledgedReadIds.add(msgId);
   }
@@ -191,9 +388,12 @@ function renderClients(ids) {
     activePeer = null;
     clearReply();
     unreadByPeer.delete(departedPeer);
-    $("peer-head").textContent = "select a client to chat ~";
-    $("messages").replaceChildren();
-    sysLine(`${departedPeer} left — select another client`);
+    $("peer-head").textContent = `:: ${departedPeer} left — select a client to chat ~`;
+    // The conversation stays on screen. Peer ids are connection-scoped, so
+    // every reconnect retires the old id; wiping here would destroy the page
+    // history — including failed/unknown messages and their retry controls,
+    // which are the user's only evidence of what happened.
+    sysLine(`${departedPeer} left — select another client to keep chatting`);
   }
 }
 
@@ -239,16 +439,81 @@ function recordMessage(peerId, msg) {
       }
     });
   }
-  const entry = { ...msg, el: li };
+  const entry = {
+    ...msg,
+    el: li,
+    peerId,
+    outcome: msg.mine ? "PENDING" : null,
+  };
   (history[peerId] ||= []).push(entry);
   byMsgId[msg.id] = entry;
+  if (msg.mine) paintOutcome(entry);
   if (peerId === activePeer) { $("messages").append(li); scrollToEnd(); }
   else if (!msg.mine) sysLine(`new message from ${msg.from} — click them in the sidebar`);
 }
 
-function setTicks(msgId, mark) {
-  const entry = byMsgId[msgId];
-  if (entry) entry.el.querySelector(".ticks").textContent = ` [${mark}]`;
+function setOutcome(msg) {
+  const entry = byMsgId[msg.msg_id];
+  if (!entry) return;
+  const previous = entry.outcome;
+  const duplicateRejection = msg.outcome === "FAILED"
+    && msg.code === "DUPLICATE_MESSAGE_ID"
+    && previous !== null
+    && previous !== "PENDING";
+  if (duplicateRejection) {
+    sysLine(`${msg.code}: ${msg.detail} (message remains ${previous.toLowerCase()})`);
+    return;
+  }
+  if (!outcomeTransitions[previous]?.has(msg.outcome)) return;
+  entry.outcome = msg.outcome;
+  entry.failureCode = msg.code || null;
+  paintOutcome(entry);
+  if (msg.outcome === "FAILED") sysLine(`${msg.code}: ${msg.detail}`);
+}
+
+// Every outgoing message shows a visible state label, plus a retry control
+// whenever the message can still be resent under a new id.
+function paintOutcome(entry) {
+  const ticks = entry.el.querySelector(".ticks");
+  if (!ticks) return;
+  const label = outcomeLabels[entry.outcome] || entry.outcome;
+  ticks.textContent = ` [${label}]`;
+  ticks.setAttribute("data-outcome", entry.outcome);
+  const existing = entry.retryButton;
+  if (!RETRYABLE_OUTCOMES.has(entry.outcome)) {
+    if (existing) { existing.remove?.(); entry.retryButton = null; }
+    return;
+  }
+  if (existing) return;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "retry";
+  button.textContent = "retry";
+  button.setAttribute(
+    "aria-label", `Resend message as a new message: ${entry.body}`
+  );
+  button.addEventListener("click", () => retryMessage(entry));
+  entry.retryButton = button;
+  entry.el.append(button);
+}
+
+// A retry is always a new message, never a resend of the original id.
+function retryMessage(entry) {
+  if (!RETRYABLE_OUTCOMES.has(entry.outcome)) return;
+  if (!knownClients.includes(entry.to)) {
+    // Recipient ids are connection-scoped: after a reconnect the old id may
+    // belong to nobody, or to somebody else. Never guess a target.
+    $("input").value = entry.body;
+    sysLine(`${entry.to} is not connected now — pick a current client, then send`);
+    $("input").focus();
+    return;
+  }
+  const msg = {
+    type: "DM", id: makeMessageId(), to: entry.to, body: entry.body,
+    reply_to: null,
+  };
+  if (!send(msg)) return;
+  recordMessage(entry.to, { ...msg, mine: true });
 }
 
 function sysLine(text) {
@@ -282,7 +547,7 @@ $("composer").addEventListener("submit", (ev) => {
   const body = $("input").value.trim();
   if (!body) return;
   if (!activePeer) { sysLine("pick someone in the sidebar first"); return; }
-  const msg = { type: "DM", id: makeMessageId(), from: myId,
+  const msg = { type: "DM", id: makeMessageId(),
                 to: activePeer, body,
                 reply_to: replyTo?.peerId === activePeer ? replyTo.msgId : null };
   if (!send(msg)) return;
@@ -295,9 +560,14 @@ function makeMessageId() {
   return globalThis.crypto?.randomUUID?.()
     ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
+function makeRequestId() { return makeMessageId(); }
 
 $("exit").addEventListener("click", () => {
-  if (ws?.readyState === WebSocket.OPEN) send({ type: "EXIT" });
+  cancelReconnectTimers();
+  forgetCredentials();
+  if (ws?.readyState === WebSocket.OPEN) {
+    send({ type: "EXIT", request_id: makeRequestId() });
+  }
   ws?.close();
   location.reload();
 });

@@ -68,7 +68,19 @@ button:disabled, input:disabled { cursor: not-allowed; opacity: .65; }
 #messages li.me   { border-left: 2px solid var(--accent); margin-left: auto; }
 #messages li.sys  { color: var(--muted); font-style: italic; }
 .meta { color: var(--muted); font-size: .8em; display: block; }
+/* Outcome state is carried by the text label itself; colour only reinforces
+   it, so the state stays readable without colour perception. */
 .ticks { color: var(--accent); }
+.ticks[data-outcome="FAILED"] { color: var(--error); }
+.ticks[data-outcome="UNKNOWN"] { color: var(--muted); }
+.ticks[data-outcome="PENDING"] { color: var(--muted); }
+button.retry {
+  margin-top: .35rem; padding: .15rem .5rem; font-size: .8em;
+  color: var(--accent);
+}
+#reconnect {
+  padding: .35rem .5rem; color: var(--accent); align-self: flex-start;
+}
 .quote { color: var(--muted); font-size: .85em; display: block;
          border-left: 1px solid var(--muted); padding-left: .5rem; }
 @keyframes fadein { from { opacity: 0; } to { opacity: 1; } }

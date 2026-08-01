@@ -1,9 +1,20 @@
-"""TCP transport: accept loop + per-client receive thread."""
+"""TCP transport: accept loop and one receive thread per client."""
 import errno
 import socket
 import threading
+import time
 
-from relay.protocol import FrameDecoder, ProtocolError, encode_frame, validate
+from relay.heartbeat import DEFAULT_WRITE_DEADLINE, set_write_deadline
+from relay.protocol import (
+    CODE_PROTOCOL,
+    CODE_UNSUPPORTED_VERSION,
+    FrameDecoder,
+    ProtocolError,
+    UnsupportedVersionError,
+    encode_frame,
+    make_correlated_error,
+    validate_client_message,
+)
 from relay.registry import ClientSession
 from relay.router import Router
 
@@ -12,21 +23,27 @@ TLS_HANDSHAKE_TIMEOUT = 5
 
 
 class TCPSession(ClientSession):
-    def __init__(self, sock: socket.socket) -> None:
-        super().__init__()
+    def __init__(
+        self,
+        sock: socket.socket,
+        *,
+        connected_at_monotonic: float | None = None,
+    ) -> None:
+        super().__init__("tcp")
+        if connected_at_monotonic is not None:
+            self.connected_at_monotonic = connected_at_monotonic
+            self.last_inbound_monotonic = connected_at_monotonic
         self._sock = sock
-        self._send_lock = threading.Lock()
         try:
             host, port = sock.getpeername()[:2]
             self.peer = f"{host}:{port}"
         except OSError:
             self.peer = None
 
-    def send(self, msg: dict) -> None:
-        with self._send_lock:
-            self._sock.sendall(encode_frame(msg))
+    def _send_wire(self, message: dict) -> None:
+        self._sock.sendall(encode_frame(message))
 
-    def close(self) -> None:
+    def _close_wire(self) -> None:
         try:
             self._sock.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -34,55 +51,110 @@ class TCPSession(ClientSession):
         self._sock.close()
 
 
-def _client_loop(sock: socket.socket, router: Router) -> None:
-    session = TCPSession(sock)
+def _client_loop(
+    sock: socket.socket,
+    router: Router,
+    connected_at_monotonic: float | None = None,
+) -> None:
+    session = TCPSession(
+        sock,
+        connected_at_monotonic=connected_at_monotonic,
+    )
     decoder = FrameDecoder()
+    failed_message = None
     try:
-        while True:
-            data = sock.recv(4096)
+        while not session.closed_event.is_set():
+            if session.authenticated_event.is_set():
+                sock.settimeout(None)
+            else:
+                remaining = router.auth_time_remaining(session)
+                if remaining <= 0:
+                    router.expire_auth(session)
+                    break
+                sock.settimeout(remaining)
+            try:
+                data = sock.recv(4096)
+            except socket.timeout:
+                if not session.authenticated_event.is_set():
+                    router.expire_auth(session)
+                    break
+                continue
             if not data:
                 break
-            for msg in decoder.feed(data):
-                router.handle(session, validate(msg))
-    except ProtocolError as exc:
+            session.note_inbound()
+            for message in decoder.feed(data):
+                failed_message = message
+                router.handle(session, validate_client_message(message))
+                failed_message = None
+                if session.closed_event.is_set():
+                    break
+    except (UnsupportedVersionError, ProtocolError) as exc:
+        code = (
+            CODE_UNSUPPORTED_VERSION
+            if isinstance(exc, UnsupportedVersionError)
+            else CODE_PROTOCOL
+        )
         try:
-            session.send({"type": "ERROR", "code": "PROTOCOL",
-                          "detail": str(exc)})
-        except OSError:
+            session.send_server(make_correlated_error(
+                failed_message,
+                code,
+                str(exc),
+                fatal=True,
+            ))
+        except (OSError, ProtocolError):
             pass
     except OSError:
         pass
     finally:
         router.disconnect(session)
-        # Unjoined/protocol-failing sessions aren't owned by the registry, so
-        # the transport remains responsible for closing the accepted socket.
+        # Unauthenticated/protocol-failing sessions aren't registry-owned.
         try:
             session.close()
         except OSError:
             pass
 
 
-def _client_worker(sock: socket.socket, router: Router, ssl_context) -> None:
+def _client_worker(
+    sock: socket.socket,
+    router: Router,
+    ssl_context,
+    connected_at_monotonic: float,
+    write_deadline: float = DEFAULT_WRITE_DEADLINE,
+) -> None:
+    # Bound every blocking write for this connection before any thread can
+    # write to it. Set on the raw socket so the option is already in force
+    # during the TLS handshake, and it survives ssl wrapping (same fd).
+    try:
+        set_write_deadline(sock, write_deadline)
+    except OSError:
+        # A platform without SO_SNDTIMEO cannot promise a write bound; refuse
+        # the connection rather than silently accepting an unreapable session.
+        sock.close()
+        raise
     if ssl_context is not None:
         try:
-            sock.settimeout(TLS_HANDSHAKE_TIMEOUT)
+            auth_remaining = (
+                connected_at_monotonic
+                + router.auth_timeout
+                - time.monotonic()
+            )
+            if auth_remaining <= 0:
+                sock.close()
+                return
+            sock.settimeout(min(TLS_HANDSHAKE_TIMEOUT, auth_remaining))
             sock = ssl_context.wrap_socket(sock, server_side=True)
             sock.settimeout(None)
         except OSError:
             sock.close()
             return
-    _client_loop(sock, router)
+    _client_loop(sock, router, connected_at_monotonic)
 
 
 def serve_tcp(host: str, port: int, router: Router,
               ssl_context=None, ready: threading.Event | None = None,
-              stop: threading.Event | None = None) -> None:
-    """Run a blocking thread-per-client listener.
-
-    ``stop`` is optional for API compatibility. When provided, setting it
-    stops acceptance promptly, closes the listener, and lets its owner join
-    this function's thread deterministically.
-    """
+              stop: threading.Event | None = None,
+              write_deadline: float = DEFAULT_WRITE_DEADLINE) -> None:
+    """Run a blocking thread-per-client listener."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -108,10 +180,11 @@ def serve_tcp(host: str, port: int, router: Router,
                     continue
                 print(f"[tcp] accept error: {exc}")
                 break
+            accepted_at = time.monotonic()
             print(f"[tcp] connection from {addr[0]}:{addr[1]}")
             threading.Thread(
                 target=_client_worker,
-                args=(conn, router, ssl_context),
+                args=(conn, router, ssl_context, accepted_at, write_deadline),
                 daemon=True,
             ).start()
     finally:

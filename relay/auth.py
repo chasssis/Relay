@@ -211,38 +211,39 @@ class Authenticator:
         now = self._clock()
         with self._lock:
             _, locked_until = self._failures.get(canonical, (0, 0.0))
-            if locked_until > now:
-                self._audit("auth_locked", canonical, peer)
-                return AuthDecision(False)
-            if locked_until:
+            locked = locked_until > now
+            if locked_until and not locked:
                 self._failures.pop(canonical, None)
+        if locked:
+            self._audit("auth_locked", canonical, peer)
+            return AuthDecision(False)
 
         verified = self._store.verify(username, password)
         with self._lock:
             if verified:
                 self._failures.pop(canonical, None)
-                self._audit("auth_success", canonical, peer)
-                return AuthDecision(True, canonical)
-            # Re-read after the expensive hash because other threads may have
-            # updated this account while verification ran.
-            count, current_lock = self._failures.get(canonical, (0, 0.0))
-            now = self._clock()
-            if current_lock > now:
-                self._audit("auth_locked", canonical, peer)
-                return AuthDecision(False)
-            count += 1
-            locked_until = (
-                now + self._lockout_seconds
-                if count >= self._max_failures
-                else 0.0
-            )
-            self._failures[canonical] = (count, locked_until)
-            self._audit(
-                "auth_lockout" if locked_until else "auth_failure",
-                canonical,
-                peer,
-            )
-            return AuthDecision(False)
+                event = "auth_success"
+                decision = AuthDecision(True, canonical)
+            else:
+                # Re-read after the expensive hash because other threads may
+                # have updated this account while verification ran.
+                count, current_lock = self._failures.get(canonical, (0, 0.0))
+                now = self._clock()
+                if current_lock > now:
+                    event = "auth_locked"
+                else:
+                    count += 1
+                    locked_until = (
+                        now + self._lockout_seconds
+                        if count >= self._max_failures
+                        else 0.0
+                    )
+                    self._failures[canonical] = (count, locked_until)
+                    event = "auth_lockout" if locked_until else "auth_failure"
+                decision = AuthDecision(False)
+
+        self._audit(event, canonical, peer)
+        return decision
 
 
 class JsonAuditLog:

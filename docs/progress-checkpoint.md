@@ -2,7 +2,135 @@
 
 ## Phase just completed
 
-**Phase 4 — Application heartbeat.**
+**Phase 5 — Bounded reconnect and client outcome state.** (Phase 4 and the
+Phase 4a write-deadline fix are recorded below.)
+
+### Files modified in Phase 5
+
+`client.py` (substantial refactor), `relay/commands.py`, `web/chat.js`
+(substantial refactor), `web/index.html`, `web/style.css`,
+`tests/test_client.py`, `tests/test_web_static.py`.
+
+### Shared reconnect policy
+
+Both clients implement the same policy: delays `0.5, 1, 2, 4, 8, 10, 10, 10`
+seconds with symmetric ±20% jitter, a hard stop after eight consecutive
+attempts, and a budget that refreshes **only** after 30 seconds continuously
+online. Transport loss, abnormal close, pre-auth connection loss, `AUTH_TIMEOUT`
+and `SERVER_FULL` all retry; `AUTH_FAILED`, `UNSUPPORTED_VERSION`, explicit exit
+and repeated server-protocol violations do not.
+
+### Terminal client
+
+`main()` is split into a process-level `ClientController` and replaceable
+`ClientSession` connection generations. The controller owns the credentials,
+the single input thread, the `ReconnectPolicy`, and the `OutgoingHistory`; a
+generation owns its socket, receiver, identity, roster, and expected server
+sequence, all discarded when that connection ends. The blocking input daemon is
+started once and shared, so reconnects never create competing `input()`
+readers — asserted directly by patching `_read_input` and counting calls across
+three generations. Credentials are held only in process memory and dropped on
+explicit exit, unrecoverable auth failure, or final shutdown; the code says
+plainly that Python cannot promise secure erasure. In-flight DMs become
+`UNKNOWN` on connection loss and are never resent. `.retry <n>` resends a
+`FAILED`/`UNKNOWN` record under a brand-new UUID, and refuses to guess a target
+when the connection-scoped recipient id is absent from the current roster —
+printing the body so it can be re-sent by hand. `.reconnect` is available once
+the budget is spent.
+
+### Browser client
+
+Socket creation moved into a generation-scoped `openConnection()`, keeping the
+`socket !== ws` stale-event guards. Close and error are deduplicated through a
+single `settle()` so one physical failure produces exactly one status line and
+one scheduled reconnect. The status region reports `connecting`,
+`authenticating`, `online`, `reconnecting in Ns (attempt X/8)`, `offline`, and
+`gave up`, with a manual reconnect button. Composing is disabled while
+disconnected and re-enabled after reauthentication. Outgoing messages render
+text labels (`pending`, `accepted`, `✓ delivered`, `✓✓ read`, `✕ failed`,
+`? unknown`) rather than relying on ticks or colour, and failed/unknown
+messages expose an accessible retry button whose `aria-label` includes the body.
+Credentials stay in page memory, the password field is cleared the moment it is
+read, and a source-level test asserts no `localStorage`/`sessionStorage`/cookie
+use.
+
+### Test results
+
+```
+python certs/make_certs.py      -> wrote certs/dev.key and certs/dev.crt
+python selftest.py              -> Ran 253 tests, OK
+python -m unittest discover -s tests -v
+                                -> Ran 253 tests, OK
+```
+
+Up from 215. Three extra consecutive selftest runs passed. The browser tests
+were restructured around a shared Node harness (`HARNESS_PRELUDE` +
+`run_harness()`) with controllable timers, which removed roughly 200 lines of
+triplicated fake-DOM code and made reconnect timing deterministic.
+
+### Review findings and how they were resolved
+
+A review subagent returned INCOMPLETE with six defects. All were valid; all are
+fixed.
+
+1. **The browser refreshed its reconnect budget on every successful auth**
+   (`AUTH_SUCCESS` set `reconnectAttempts = 0`), so a server that accepted a
+   client and immediately dropped it was retried forever — the reviewer probed
+   21 generations still showing "attempt 1/8". Only the 30-second stable check
+   refreshes the budget now, and the flapping-server scenario is a test
+   (`test_authenticating_does_not_refresh_the_attempt_budget`, asserting
+   exactly nine sockets).
+2. **Reconnect still destroyed the page history.** The earlier fix covered
+   `finishGeneration()` but not `renderClients()`, which wiped `#messages`
+   whenever the active peer was absent from a new roster — which is *every*
+   reconnect, because peer ids are connection-scoped. The pane is now retained
+   and the header explains that the peer left.
+3. **The UNKNOWN message and its retry button became unreachable after a
+   reconnect** for the same reason, which would have made the plan's own
+   failure-evidence step 8 impossible in the browser. Fixed by (2).
+4. **Two tests were vacuous.** `historyPreserved` compared total child count,
+   which a wipe plus one system line satisfies; it now counts the surviving
+   outgoing message. The unknown/retry test reconnected with the peer keeping
+   the *same* id and clicked a button reference captured before the drop; it
+   now changes both identities and locates the control in the post-reconnect
+   UI, asserting it is the same element.
+5. **`tests/test_commands.py` had no coverage of the new parsing** even though
+   the plan lists it. Added — and it immediately found a real bug: `.retryX 1`
+   was accepted as a retry because the branch used a prefix match. The command
+   token is now matched exactly.
+6. **The terminal had no bound on protocol violations** while the browser did,
+   so a server violating the protocol every 31 seconds would be reconnected to
+   forever. Both clients now stop after two consecutive violations, and a
+   stable generation forgives an earlier one.
+
+Also addressed from the same review: the unused `RETRYABLE_ERROR_CODES`
+constant, which documented a policy the code did not implement, was deleted;
+and the dangling "see docs/architecture.md" pointer in both clients is now a
+real section covering the delay table, jitter, the deliberate choice not to
+refresh the budget on auth, the retry/no-retry classification, and what a
+reconnect does and does not do.
+
+### Deviations
+
+`relay/commands.py` gained `.retry <n>` and `.reconnect` but the parser stays
+pure: resolving a retry needs live roster and history state, so it returns a
+`_local` action carrying the number and `ClientController._retry()` completes
+it.
+
+### Known limitations carried forward
+
+- Commands typed during backoff are queued and execute against the *next*
+  generation, so a `.msg` aimed at a connection-scoped id from the previous
+  generation can be misdirected. `.retry` already guards against this; plain
+  `.msg` does not.
+- After a non-retryable auth failure that follows a successful login, the
+  browser shows the error inside the hidden join overlay, so the page offers no
+  visible recovery except a reload.
+- `OutgoingHistory` is unbounded for the process lifetime.
+
+---
+
+## Phase 4 — Application heartbeat
 
 ## Files modified or added in Phase 4
 
@@ -59,14 +187,14 @@ Modified:
 
 ```
 python certs/make_certs.py      -> wrote certs/dev.key and certs/dev.crt
-python selftest.py              -> Ran 203 tests, OK
+python selftest.py              -> Ran 215 tests, OK
 python -m unittest discover -s tests -v
-                                -> Ran 203 tests, OK (203 passed, 0 failed, 0 errors)
+                                -> Ran 215 tests, OK (215 passed, 0 failed, 0 errors)
 ```
 
-Up from 163 tests at the end of Phase 3. The suite was run four additional
-consecutive times to confirm the new timing-sensitive tests are not flaky; all
-four passed.
+Up from 163 tests at the end of Phase 3 (203 after Phase 4, 215 after the
+write-deadline fix below). The suite was run four additional consecutive times
+to confirm the timing-sensitive tests are not flaky; all four passed.
 
 ## Review findings and how they were resolved
 
@@ -92,22 +220,73 @@ rechecks stopped/closed state so a session closing for an unrelated reason
 cannot be blamed for a heartbeat timeout, and the stale `docs/security.md`
 claim was corrected.
 
-## Deviations and open items
+## Phase 4a — bounded write deadline (follow-up fix)
 
-**Open question for the next phase.** A blocked physical write to one session
-still serializes that session's own roster sends and its close, because
-`_broadcast_client_list()` walks recipients sequentially and each
-`_send_roster()` takes that recipient's I/O lock. DM routing between unrelated
-sessions is unaffected, and this behavior predates Phase 4 — the pre-existing
-`test_blocked_session_send_does_not_freeze_unrelated_routing` already scoped
-its guarantee to DM routing. What Phase 4 changes is that a heartbeat is the
-first writer that can block on a *schedule* rather than only on user traffic.
-Fixing it would mean restructuring the per-session I/O lock, which the plan
-explicitly locks down ("Keep the router's per-session higher-level I/O lock for
-roster freshness and router send-vs-close ordering; do not change the tested
-global-lock/I/O separation"), so it was not changed here. Phase 5 multiplies
-roster churn through reconnects, so this is worth an explicit decision before
-that work starts.
+The open question left at the end of Phase 4 was escalated and fixed before
+Phase 5. The defect was more serious than the original write-up described.
+
+**Confirmed diagnosis.** `send_heartbeat()` is `_send()`, which takes
+`_io_lock_for(session)` → `send_server()` → `_wire_lock` → `sendall()` with no
+deadline. When a write to session C stalls, C's own heartbeat worker parks
+inside `_send_ping()` and never reaches `_await_pong()`, so `_timed_out()`,
+`heartbeat_timeout()`, and `disconnect()` never run: **the heartbeat cannot
+reap the session it is blocked on.** A probe confirmed all three consequences —
+the session survived 6× past its deadline and was never closed, an unrelated
+join's roster broadcast blocked, and even an explicit `disconnect()` of the
+stalled session blocked. Releasing the write let cleanup converge correctly,
+confirming only the unbounded write was wrong.
+
+The trigger is not a client that stops reading entirely; that client also stops
+answering PONG and is evicted normally, long before a small periodic PING can
+fill a socket buffer. Probes reproduced exactly this: a fully-stopped reader
+was caught by the ordinary PONG deadline in both bounded and unbounded runs.
+The dangerous case is a slow consumer under burst, where the PING write itself
+stalls — observed in a burst run as `ping_write ok=False in 0.93s`.
+
+**Fix: a bounded write deadline at the wire layer.** Phase 1 item 7 is intact;
+the per-session I/O lock is unchanged. `relay/heartbeat.py` gains
+`DEFAULT_WRITE_DEADLINE` (10 s) and `set_write_deadline()`, applied by both
+transports to every accepted socket and injectable through a `write_deadline`
+parameter on `serve_tcp`/`serve_ws`.
+
+- `SO_SNDTIMEO`, not `settimeout()`: the TCP reader calls
+  `settimeout(remaining)` / `settimeout(None)` on every loop iteration and
+  would clobber a timeout set that way. A test asserts the option survives
+  those calls.
+- Platform split: `struct timeval` (`@ll`) on POSIX, a `DWORD` of milliseconds
+  on Windows, never rounding sub-second values down to "no timeout".
+- Verified empirically on Windows that blocking `sendall()` really does
+  surface the option — it raised `TimeoutError` (WSAETIMEDOUT) at 0.51 s for a
+  0.5 s deadline. On Linux, CPython does not retry `EAGAIN` when
+  `sock_timeout < 0` (blocking mode), so it raises `BlockingIOError`; the
+  round-trip `getsockopt` test proves the option is set correctly there, and
+  CI exercises the Linux path.
+- An expired write is fatal and evicts: a partial frame leaves the byte stream
+  (and, on WebSocket, the library's framing state) incoherent. The WS call site
+  carries a comment saying why it must never be turned into a retry.
+
+**Roster failures now converge on cleanup.** `_send_roster()` previously
+returned `False` for both "deliberately skipped" and "the write raised", and
+nothing acted on either. It now returns `ROSTER_SENT` / `ROSTER_SKIPPED` /
+`ROSTER_FAILED`, and `_broadcast_client_list()` disconnects genuinely
+unreachable recipients — matching what `_send()` and `_delivery_failed()`
+already did. Without this the deadline would have bounded the stall but left
+the ghost in the roster.
+
+**Tests added:** `StallingPingSession` / `StallingRosterSession` in
+`tests/test_router.py` (a stalling send that expires, per the requested harness
+— no kernel buffer manipulation), `TestBoundedWriteDeadline` covering eviction
+of the session a write blocked on, broadcast completion while a peer stalls,
+roster-write eviction, and skip-versus-failure classification;
+`TestWriteDeadline` in `tests/test_heartbeat.py` for the socket option itself;
+and per-transport tests that the deadline reaches the live socket of every
+accepted TCP and WebSocket connection.
+
+**Documented** in `docs/security.md` under "Bounded write deadline": the
+original limitation, that it predates Phase 4, and why the fix was a write
+deadline rather than restructuring the per-session I/O lock.
+
+## Deviations and open items
 
 **Deferred to Phase 7 (not a Phase 4 miss).** Plan item 7 says to publish
 heartbeat metadata to observability. `Router.heartbeat_snapshot()` and
@@ -122,12 +301,18 @@ not virtualize waiting. Tests therefore combine a fake clock with a small
 `resolution` and short real intervals. No unit test waits a production
 duration.
 
-**Still untracked in git:** `relay/heartbeat.py`, `tests/test_heartbeat.py`,
-`tests/test_server.py`, and `docs/progress-checkpoint.md`. A commit that misses
-`relay/heartbeat.py` would break `server.py`'s import outright.
+**Tracking resolved.** `relay/heartbeat.py`, `tests/test_heartbeat.py`,
+`tests/test_server.py`, and `docs/progress-checkpoint.md` were committed as
+`4da685a` before the write-deadline work began, so a checkout can no longer be
+missing the module `server.py` imports.
+
+**Residual verification gap.** The bounded-write path is proven deterministically
+by the harness tests and empirically on Windows. A deterministic *real-socket*
+stall is timing-dependent — whether a small PING fills the buffer depends on
+socket auto-tuning — which is why the committed coverage uses a stalling-send
+harness rather than kernel buffer manipulation.
 
 ## Next phase
 
-**Phase 5 — Bounded reconnect and client outcome state** (`client.py`,
-`relay/commands.py`, `web/chat.js`, `web/index.html`, `web/style.css`,
-`tests/test_client.py`, `tests/test_commands.py`, `tests/test_web_static.py`).
+**Phase 6 — Terminal control-character sanitization** (`client.py`,
+`tests/test_client.py`, `docs/security.md`).

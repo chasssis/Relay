@@ -11,6 +11,9 @@ registry removal, close idempotence, and roster versioning stay consistent.
 from __future__ import annotations
 
 import math
+import socket
+import struct
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -21,6 +24,10 @@ DEFAULT_INTERVAL = 15.0
 DEFAULT_PONG_DEADLINE = 10.0
 # Longest a worker may sleep before rechecking stop/closed state.
 DEFAULT_RESOLUTION = 1.0
+# Longest one blocking physical write may take before the peer is declared
+# unreachable. A heartbeat cannot reap the session it is itself blocked on, so
+# without this bound a stalled write outlives the liveness it exists to prove.
+DEFAULT_WRITE_DEADLINE = 10.0
 
 
 def _positive(name: str, value: object) -> float:
@@ -32,6 +39,34 @@ def _positive(name: str, value: object) -> float:
     ):
         raise ValueError(f"{name} must be a positive finite number")
     return float(value)
+
+
+def set_write_deadline(
+    sock, seconds: float = DEFAULT_WRITE_DEADLINE
+) -> None:
+    """Bound one blocking socket write with ``SO_SNDTIMEO``.
+
+    ``socket.settimeout()`` cannot be used for this. The TCP reader thread
+    resets the socket timeout on every loop iteration (``settimeout(None)``
+    once authenticated), so a write deadline set that way is clobbered almost
+    immediately. ``SO_SNDTIMEO`` is a kernel-level option that those calls
+    leave alone, and it applies only while the socket is in blocking mode —
+    exactly the post-authentication state where a write can stall forever.
+
+    An expired write leaves a partially written frame behind, so callers must
+    treat the resulting error as fatal for that connection and evict the
+    session. Retrying would resume a broken frame mid-stream.
+    """
+    _positive("write_deadline", seconds)
+    if sys.platform == "win32":
+        # Windows SO_SNDTIMEO is a DWORD of milliseconds; never round to zero,
+        # which would mean "no timeout".
+        value = max(1, int(seconds * 1000))
+    else:
+        # POSIX SO_SNDTIMEO is a struct timeval of native longs.
+        whole = int(seconds)
+        value = struct.pack("@ll", whole, int(round((seconds - whole) * 1e6)))
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, value)
 
 
 class HeartbeatMonitor:

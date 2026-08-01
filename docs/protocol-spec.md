@@ -1,6 +1,6 @@
 # Relay Application Protocol Specification
 
-**Version:** 2.0 draft
+**Version:** 3.0 draft
 **Transport:** TLS over TCP or secure WebSocket (WSS)
 **Encoding:** UTF-8 JSON objects
 
@@ -21,7 +21,14 @@ prefix. Binary WebSocket messages are rejected.
 | Client list | 1,000 entries |
 
 Unknown fields, missing fields, incorrect JSON types, empty required strings,
-and values beyond these limits are protocol errors.
+and values beyond these limits are protocol errors. Client and server messages
+use separate strict schemas. Client messages never include the server envelope.
+
+Every server message includes `server_time`, an RFC 3339 UTC timestamp ending in
+`Z`, and `server_seq`, a positive per-connection sequence. The first successful
+physical write is sequence 1; each successful write advances by exactly one.
+Failed writes do not consume a sequence. `CLIENT_LIST` also includes the positive
+router `roster_version` used to prevent stale roster delivery.
 
 ## Session state
 
@@ -49,16 +56,18 @@ identity.
 | Required field | Type | Meaning |
 |---|---|---|
 | `type` | string | `"AUTH"` |
+| `protocol_version` | integer | `3` |
+| `request_id` | string | Correlates authentication errors |
 | `username` | string | Provisioned account name |
 | `password` | string | Password sent only inside TLS/WSS |
 
 **Success response:** `AUTH_SUCCESS`
-**Error response:** `AUTH_FAILED` for all bad, unknown, or temporarily locked
-credentials. The response is intentionally generic to reduce account
-enumeration.
+**Error response:** `ERROR/AUTH_FAILED` for all bad, unknown, or temporarily
+locked credentials, or `ERROR/UNSUPPORTED_VERSION`. Authentication failure is
+intentionally generic to reduce account enumeration.
 
 ```json
-{"type":"AUTH","username":"alice","password":"example only"}
+{"type":"AUTH","protocol_version":3,"request_id":"a1","username":"alice","password":"example only"}
 ```
 
 ### `AUTH_SUCCESS`
@@ -72,29 +81,10 @@ enumeration.
 | `id` | string | Unique live ID such as `alice#4821` |
 
 **Success response:** followed by `CLIENT_LIST`
-**Error response:** not applicable; failure uses `AUTH_FAILED`.
+**Error response:** not applicable; failure uses `ERROR/AUTH_FAILED`.
 
 ```json
-{"type":"AUTH_SUCCESS","id":"alice#4821"}
-```
-
-### `AUTH_FAILED`
-
-**Direction:** server → client
-**Purpose:** Reject authentication without disclosing whether an account
-exists or is locked.
-
-| Required field | Type | Meaning |
-|---|---|---|
-| `type` | string | `"AUTH_FAILED"` |
-| `code` | string | `"AUTH_FAILED"` |
-| `detail` | string | Generic display message |
-
-**Success response:** not applicable
-**Error response:** this message is the authentication error response.
-
-```json
-{"type":"AUTH_FAILED","code":"AUTH_FAILED","detail":"authentication failed"}
+{"type":"AUTH_SUCCESS","id":"alice#4821","server_time":"2026-07-30T12:34:56.123456Z","server_seq":1}
 ```
 
 ### `CLIENT_LIST`
@@ -107,13 +97,14 @@ successful login, exit, or detected disconnect.
 |---|---|---|
 | `type` | string | `"CLIENT_LIST"` |
 | `clients` | array of strings | Sorted live session IDs |
+| `roster_version` | positive integer | Monotonic router roster revision |
 
 **Success response:** none
 **Error response:** clients cannot send this type; doing so receives
 `ERROR/PROTOCOL`.
 
 ```json
-{"type":"CLIENT_LIST","clients":["alice#4821","bob#1024"]}
+{"type":"CLIENT_LIST","clients":["alice#4821","bob#1024"],"roster_version":2,"server_time":"2026-07-30T12:34:56.123456Z","server_seq":3}
 ```
 
 ### `DM`
@@ -124,57 +115,79 @@ successful login, exit, or detected disconnect.
 | Required field | Type | Meaning |
 |---|---|---|
 | `type` | string | `"DM"` |
-| `id` | string | Sender-generated unique message ID |
-| `from` | string | Client value is ignored; server stamps session ID |
+| `id` | string | Sender-generated unique message ID and correlation ID |
 | `to` | string | Live recipient session ID |
 | `body` | string | Message text |
-| `reply_to` | string or null | Earlier message ID in the same conversation |
+| `reply_to` | string or null | Earlier message ID between the same physical endpoint sessions |
 
-**Success response:** `ACK_DELIVERED` after the server successfully writes the
-DM to the recipient session. A later `ACK_READ` may follow.
-**Error responses:** `ERROR/DUPLICATE_MESSAGE_ID`,
-`ERROR/UNKNOWN_RECIPIENT`, `ERROR/INVALID_REPLY`, `ERROR/AUTH_REQUIRED`, or
-`ERROR/PROTOCOL`.
+The client request must not contain `from`; the server adds the authenticated
+sender ID only to the forwarded server message. Reply authorization checks both
+public IDs and the sender/recipient connection IDs captured for the referenced
+message. Reusing either public ID cannot resume an earlier conversation.
+
+**Success responses:** correlated `DM_OUTCOME/ACCEPTED`, followed by
+`DM_OUTCOME/DELIVERED` after the recipient transport write completes. A later
+valid read acknowledgement produces `DM_OUTCOME/READ`.
+**Failure responses:** duplicate IDs, invalid replies, unknown recipients,
+message-history admission pressure, and recipient write failures produce
+correlated `DM_OUTCOME/FAILED`. Authentication and protocol-state failures still
+use general `ERROR` messages. If the bounded history contains only in-flight DMs,
+the new DM is rejected with retryable `SERVER_FULL`; an accepted DM is never
+evicted before its delivery attempt resolves.
 
 ```json
-{"type":"DM","id":"d6e4","from":"alice#4821","to":"bob#1024","body":"hello","reply_to":null}
+{"type":"DM","id":"d6e4","to":"bob#1024","body":"hello","reply_to":null}
 ```
 
-### `ACK_DELIVERED`
+### `DM_OUTCOME`
 
 **Direction:** server → original sender
-**Purpose:** Confirm that the recipient session's transport write completed.
-It does not prove that the human read the message.
+**Purpose:** Report the monotonic server outcome for one correlated DM.
 
 | Required field | Type | Meaning |
 |---|---|---|
-| `type` | string | `"ACK_DELIVERED"` |
+| `type` | string | `"DM_OUTCOME"` |
 | `msg_id` | string | Correlated DM ID |
+| `outcome` | string | `ACCEPTED`, `DELIVERED`, `READ`, or `FAILED` |
+| `code` | string or null | Stable failure code for `FAILED` only |
+| `detail` | string or null | Bounded failure explanation for `FAILED` only |
+| `retryable` | boolean | Whether an explicit new-ID retry may be appropriate |
 
-**Success response:** none
-**Error response:** clients cannot send this type; doing so receives
-`ERROR/PROTOCOL`.
+`READ` is terminal and cannot regress to `DELIVERED`, including when the read
+acknowledgement races ahead of completion reporting for the recipient write.
+`FAILED` changes client message state only from `PENDING` or `ACCEPTED`.
+A duplicate submission reuses the original correlation ID, so its
+`DUPLICATE_MESSAGE_ID` failure rejects that second attempt without changing an
+already accepted, delivered, or read message; compatible clients retain the
+established state and show the rejection as a separate event. `DELIVERY_FAILED`
+and capacity-related `SERVER_FULL` failures are retryable; duplicate IDs,
+invalid replies, and unknown connection-scoped recipients are not.
 
 ```json
-{"type":"ACK_DELIVERED","msg_id":"d6e4"}
+{"type":"DM_OUTCOME","msg_id":"d6e4","outcome":"DELIVERED","code":null,"detail":null,"retryable":false,"server_time":"2026-07-30T12:34:57.000000Z","server_seq":5}
 ```
 
 ### `ACK_READ`
 
-**Direction:** actual recipient → server → original sender
-**Purpose:** Confirm that the recipient client displayed the message.
+**Direction:** actual recipient → server
+**Purpose:** Report that the recipient client displayed the message.
 
 | Required field | Type | Meaning |
 |---|---|---|
 | `type` | string | `"ACK_READ"` |
+| `request_id` | string | Correlates request errors |
 | `msg_id` | string | Correlated DM ID |
 
-**Success response:** server forwards one `ACK_READ` to the original sender.
-**Error response:** unknown, duplicate, or unauthorized read acknowledgements
-are ignored so they cannot forge another recipient's read status.
+**Success response:** server sends one correlated `DM_OUTCOME/READ` to the
+original sender only while that exact physical sender connection remains
+registered. The acknowledgement is accepted only from the exact physical
+recipient connection recorded when the DM was accepted. Reusing either public
+ID after disconnect does not resume the old message. Unknown, duplicate,
+unauthorized, or terminal-failure read acknowledgements are ignored so they
+cannot forge or regress message status.
 
 ```json
-{"type":"ACK_READ","msg_id":"d6e4"}
+{"type":"ACK_READ","request_id":"r1","msg_id":"d6e4"}
 ```
 
 ### `EXIT`
@@ -185,13 +198,14 @@ are ignored so they cannot forge another recipient's read status.
 | Required field | Type | Meaning |
 |---|---|---|
 | `type` | string | `"EXIT"` |
+| `request_id` | string | Correlates request errors |
 
 **Success response:** connection closes; remaining clients receive
 `CLIENT_LIST`.
 **Error response:** `ERROR/AUTH_REQUIRED` if sent before authentication.
 
 ```json
-{"type":"EXIT"}
+{"type":"EXIT","request_id":"e1"}
 ```
 
 ### `ERROR`
@@ -203,21 +217,30 @@ are ignored so they cannot forge another recipient's read status.
 |---|---|---|
 | `type` | string | `"ERROR"` |
 | `code` | string | Stable machine-readable category |
-| `detail` | string | Human-readable explanation |
+| `detail` | string | Bounded human-readable explanation |
+| `request_type` | string or null | Safely extracted top-level request type |
+| `request_id` | string or null | Safely extracted request correlation ID |
+| `fatal` | boolean | Whether the connection cannot continue |
 
 **Success response:** not applicable
 **Error response:** this is the general error response.
 
-Current codes:
+Wire code catalog:
 
+- `AUTH_FAILED`
+- `UNSUPPORTED_VERSION`
+- `AUTH_TIMEOUT`
 - `AUTH_REQUIRED`
+- `SERVER_FULL`
 - `PROTOCOL`
+- `HEARTBEAT_TIMEOUT`
 - `DUPLICATE_MESSAGE_ID`
-- `UNKNOWN_RECIPIENT`
 - `INVALID_REPLY`
+- `UNKNOWN_RECIPIENT`
+- `DELIVERY_FAILED`
 
 ```json
-{"type":"ERROR","code":"UNKNOWN_RECIPIENT","detail":"no client 'bob#9999'"}
+{"type":"ERROR","code":"PROTOCOL","detail":"invalid client message","request_type":"EXIT","request_id":"e1","fatal":false,"server_time":"2026-07-30T12:34:57.000000Z","server_seq":4}
 ```
 
 ## Normal authenticated message flow
@@ -231,10 +254,11 @@ Client A                         Server                         Client B
    |                               |----------------> AUTH_SUCCESS  |
    |<---------------- CLIENT_LIST  |----------------> CLIENT_LIST   |
    | DM -------------------------->|                               |
+   |<----- DM_OUTCOME/ACCEPTED     |                               |
    |                               |--------------------------> DM  |
-   |<--------------- ACK_DELIVERED |                               |
+   |<----- DM_OUTCOME/DELIVERED    |                               |
    |                               |<-------------------- ACK_READ  |
-   |<-------------------- ACK_READ |                               |
+   |<----- DM_OUTCOME/READ         |                               |
    | EXIT ------------------------>|                               |
    |<connection closes>            |----------------> CLIENT_LIST   |
 ```

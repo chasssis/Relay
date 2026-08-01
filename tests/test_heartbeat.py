@@ -1,4 +1,7 @@
 """Heartbeat worker behaviour with injected clocks and short intervals."""
+import socket
+import struct
+import sys
 import threading
 import time
 import unittest
@@ -6,13 +9,17 @@ import unittest
 from relay.heartbeat import (
     DEFAULT_INTERVAL,
     DEFAULT_PONG_DEADLINE,
+    DEFAULT_WRITE_DEADLINE,
     HeartbeatMonitor,
     make_heartbeat_factory,
+    set_write_deadline,
 )
 from relay.registry import ClientSession
 
 # Real seconds a worker may sleep before rechecking the injected clock.
 TICK = 0.01
+# struct timeval on POSIX; a DWORD of milliseconds on Windows.
+DEADLINE_OPTION_SIZE = 4 if sys.platform == "win32" else struct.calcsize("@ll")
 
 
 def wait_for(predicate, timeout=5):
@@ -224,6 +231,64 @@ class TestHeartbeatMonitor(HeartbeatTestCase):
                 with self.subTest(field=field, value=value):
                     with self.assertRaises(ValueError):
                         HeartbeatMonitor(session, router, **{field: value})
+
+
+class TestWriteDeadline(unittest.TestCase):
+    """The wire-level bound that lets a heartbeat reap its own blocked write."""
+
+    def socket_pair(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        client = socket.create_connection(listener.getsockname())
+        server, _ = listener.accept()
+        for resource in (listener, client, server):
+            self.addCleanup(resource.close)
+        return server
+
+    def read_deadline_seconds(self, sock):
+        raw = sock.getsockopt(
+            socket.SOL_SOCKET, socket.SO_SNDTIMEO, DEADLINE_OPTION_SIZE
+        )
+        if sys.platform == "win32":
+            return struct.unpack("I", raw[:4])[0] / 1000.0
+        seconds, microseconds = struct.unpack("@ll", raw[:DEADLINE_OPTION_SIZE])
+        return seconds + microseconds / 1e6
+
+    def test_deadline_is_applied_to_a_real_socket_on_this_platform(self):
+        sock = self.socket_pair()
+
+        set_write_deadline(sock, 2.5)
+
+        self.assertAlmostEqual(self.read_deadline_seconds(sock), 2.5, places=3)
+
+    def test_deadline_survives_the_settimeout_calls_the_reader_makes(self):
+        sock = self.socket_pair()
+        set_write_deadline(sock, 3.0)
+
+        # The TCP reader resets this on every loop iteration; SO_SNDTIMEO must
+        # not be collateral damage, which is why settimeout is not used here.
+        sock.settimeout(0.5)
+        sock.settimeout(None)
+
+        self.assertAlmostEqual(self.read_deadline_seconds(sock), 3.0, places=3)
+
+    def test_sub_second_deadlines_never_round_down_to_no_timeout(self):
+        sock = self.socket_pair()
+
+        set_write_deadline(sock, 0.25)
+
+        self.assertGreater(self.read_deadline_seconds(sock), 0)
+
+    def test_default_is_documented_and_positive(self):
+        self.assertEqual(DEFAULT_WRITE_DEADLINE, 10.0)
+
+    def test_invalid_deadlines_are_rejected_before_touching_the_socket(self):
+        sock = self.socket_pair()
+        for value in (0, -1.0, float("inf"), float("nan"), True, "5"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    set_write_deadline(sock, value)
 
 
 class TestHeartbeatFactory(unittest.TestCase):

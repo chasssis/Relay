@@ -1,4 +1,4 @@
-"""Measure Relay DM-to-delivery-ACK latency through the real TCP/TLS path.
+"""Measure Relay DM-to-DELIVERED outcome latency through real TCP/TLS.
 
 Local reproducibility run:
     python tools/measure_latency.py --samples 100 --csv work/local.csv
@@ -33,7 +33,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from relay.auth import Authenticator, PasswordStore  # noqa: E402
-from relay.protocol import FrameDecoder, encode_frame  # noqa: E402
+from relay.protocol import (  # noqa: E402
+    FrameDecoder,
+    encode_frame,
+    make_auth_request,
+    make_exit_request,
+    make_pong_response,
+)
 from relay.registry import ClientRegistry  # noqa: E402
 from relay.router import Router  # noqa: E402
 from relay.store import MessageStore  # noqa: E402
@@ -51,12 +57,20 @@ class FramedSocket:
     def send(self, message: dict) -> None:
         self.sock.sendall(encode_frame(message))
 
+    def _feed(self, data: bytes) -> None:
+        """Buffer frames, answering heartbeats so a run is never evicted."""
+        for message in self.decoder.feed(data):
+            if message.get("type") == "PING":
+                self.send(make_pong_response(message["ping_id"]))
+                continue
+            self.pending.append(message)
+
     def receive(self) -> dict:
         while not self.pending:
             data = self.sock.recv(4096)
             if not data:
                 raise ConnectionError("server closed before expected message")
-            self.pending.extend(self.decoder.feed(data))
+            self._feed(data)
         return self.pending.popleft()
 
     def receive_matching(
@@ -64,19 +78,23 @@ class FramedSocket:
         message_type: str,
         key: str | None = None,
         value: str | None = None,
+        **expected: str,
     ) -> dict:
         while True:
             for _ in range(len(self.pending)):
                 message = self.pending.popleft()
-                if message.get("type") == message_type and (
-                    key is None or message.get(key) == value
+                if (
+                    message.get("type") == message_type
+                    and (key is None or message.get(key) == value)
+                    and all(message.get(field) == wanted
+                            for field, wanted in expected.items())
                 ):
                     return message
                 self.pending.append(message)
             data = self.sock.recv(4096)
             if not data:
                 raise ConnectionError("server closed before expected message")
-            self.pending.extend(self.decoder.feed(data))
+            self._feed(data)
 
 
 def connect(
@@ -94,16 +112,15 @@ def connect(
 
 
 def authenticate(client: FramedSocket, username: str, password: str) -> str:
-    client.send({
-        "type": "AUTH",
-        "username": username,
-        "password": password,
-    })
+    client.send(make_auth_request(username, password))
     while True:
         message = client.receive()
         if message["type"] == "AUTH_SUCCESS":
             return message["id"]
-        if message["type"] == "AUTH_FAILED":
+        if (
+            message.get("code") == "AUTH_FAILED"
+            and message["type"] in ("ERROR", "AUTH_FAILED")
+        ):
             raise PermissionError("benchmark account authentication failed")
 
 
@@ -150,7 +167,7 @@ def password_from_env_or_prompt(variable: str | None, prompt: str) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Measure Relay send-to-ACK_DELIVERED latency"
+        description="Measure Relay send-to-DELIVERED outcome latency"
     )
     parser.add_argument(
         "--host",
@@ -266,14 +283,18 @@ def main() -> None:
             message = {
                 "type": "DM",
                 "id": message_id,
-                "from": sender_id,
                 "to": recipient_id,
                 "body": f"latency sample {number}",
                 "reply_to": None,
             }
             started_ns = time.perf_counter_ns()
             sender.send(message)
-            sender.receive_matching("ACK_DELIVERED", "msg_id", message_id)
+            sender.receive_matching(
+                "DM_OUTCOME",
+                "msg_id",
+                message_id,
+                outcome="DELIVERED",
+            )
             elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000
             recipient.receive_matching("DM", "id", message_id)
             return elapsed_ms
@@ -349,7 +370,7 @@ def main() -> None:
             if client is None:
                 continue
             try:
-                client.send({"type": "EXIT"})
+                client.send(make_exit_request())
             except OSError:
                 pass
             client.sock.close()

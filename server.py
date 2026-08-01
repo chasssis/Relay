@@ -2,20 +2,87 @@
 
 Usage:
     python server.py [--host 0.0.0.0] [--port 12000]
-                     [--ws-port 12001] [--no-ws] [--insecure]
+                     [--ws-port 12001] [--auth-timeout 10]
+                     [--heartbeat-interval 15] [--heartbeat-timeout 10]
+                     [--no-ws] [--insecure]
 
 Provides a framed JSON protocol, authenticated identities, directed messages,
 receipts, and replies shared by TCP and WebSocket listeners.
 """
 import argparse
+import math
 from pathlib import Path
+from queue import Empty, Queue
 import threading
 
 from relay.auth import Authenticator, JsonAuditLog, PasswordStore
+from relay.heartbeat import (
+    DEFAULT_INTERVAL,
+    DEFAULT_PONG_DEADLINE,
+    make_heartbeat_factory,
+)
 from relay.registry import ClientRegistry
 from relay.router import Router
 from relay.store import MessageStore
 from relay.tcp import serve_tcp
+
+
+WS_STARTUP_TIMEOUT = 5.0
+
+
+def _positive_timeout(value: str) -> float:
+    try:
+        timeout = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if timeout <= 0 or not math.isfinite(timeout):
+        raise argparse.ArgumentTypeError("must be a positive finite number")
+    return timeout
+
+
+def _start_ws_listener(
+    target,
+    *,
+    host: str,
+    port: int,
+    router: Router,
+    ssl_context,
+    origins: list[str | None],
+    startup_timeout: float = WS_STARTUP_TIMEOUT,
+) -> threading.Thread:
+    """Start WSS and return only after bind succeeds or fails."""
+    ready = threading.Event()
+    failures: Queue[BaseException] = Queue(maxsize=1)
+
+    def run() -> None:
+        try:
+            target(
+                host,
+                port,
+                router,
+                ssl_context=ssl_context,
+                origins=origins,
+                ready=ready,
+            )
+        except BaseException as exc:
+            failures.put(exc)
+        else:
+            if not ready.is_set():
+                failures.put(RuntimeError(
+                    "WebSocket listener exited before reporting readiness"
+                ))
+        finally:
+            ready.set()
+
+    thread = threading.Thread(target=run, daemon=True, name="relay-ws-listener")
+    thread.start()
+    if not ready.wait(startup_timeout):
+        raise TimeoutError("WebSocket listener did not report readiness")
+    try:
+        failure = failures.get_nowait()
+    except Empty:
+        return thread
+    raise failure
 
 
 def main() -> None:
@@ -31,6 +98,24 @@ def main() -> None:
     parser.add_argument("--key", default="certs/dev.key")
     parser.add_argument("--users", default="config/users.json")
     parser.add_argument("--audit-log", default="logs/security.jsonl")
+    parser.add_argument(
+        "--auth-timeout",
+        type=_positive_timeout,
+        default=10.0,
+        help="seconds allowed to authenticate after connection acceptance",
+    )
+    parser.add_argument(
+        "--heartbeat-interval",
+        type=_positive_timeout,
+        default=DEFAULT_INTERVAL,
+        help="seconds between server PING probes on an authenticated session",
+    )
+    parser.add_argument(
+        "--heartbeat-timeout",
+        type=_positive_timeout,
+        default=DEFAULT_PONG_DEADLINE,
+        help="seconds a client has to answer a PING with a matching PONG",
+    )
     parser.add_argument("--ws-port", type=int, default=12001)
     parser.add_argument(
         "--ws-origin",
@@ -52,7 +137,16 @@ def main() -> None:
     authenticator = Authenticator(
         store, audit=JsonAuditLog(Path(args.audit_log))
     )
-    router = Router(ClientRegistry(), MessageStore(), authenticator)
+    router = Router(
+        ClientRegistry(),
+        MessageStore(),
+        authenticator,
+        auth_timeout=args.auth_timeout,
+        heartbeat_factory=make_heartbeat_factory(
+            interval=args.heartbeat_interval,
+            pong_deadline=args.heartbeat_timeout,
+        ),
+    )
 
     ssl_context = None
     if not args.insecure:
@@ -71,13 +165,17 @@ def main() -> None:
             "http://localhost:8080",
             "http://127.0.0.1:8080",
         ]
-        threading.Thread(target=serve_ws,
-                         args=(args.host, args.ws_port, router),
-                         kwargs={
-                             "ssl_context": ssl_context,
-                             "origins": origins,
-                         },
-                         daemon=True).start()
+        try:
+            _start_ws_listener(
+                serve_ws,
+                host=args.host,
+                port=args.ws_port,
+                router=router,
+                ssl_context=ssl_context,
+                origins=origins,
+            )
+        except Exception as exc:
+            parser.error(f"WebSocket listener failed to start: {exc}")
     serve_tcp(args.host, args.port, router, ssl_context=ssl_context)
 
 

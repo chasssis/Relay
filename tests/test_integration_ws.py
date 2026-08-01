@@ -4,8 +4,17 @@ import socket
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
-from relay.protocol import MAX_FRAME, FrameDecoder, encode_frame
+from relay.protocol import (
+    MAX_FRAME,
+    FrameDecoder,
+    encode_frame,
+    make_ack_read_request,
+    make_pong_response,
+    validate_server_message,
+)
+from relay.heartbeat import make_heartbeat_factory
 from relay.registry import ClientRegistry
 from relay.router import Router
 from relay.store import MessageStore
@@ -20,6 +29,7 @@ except ImportError:
     ws_connect = None
     HAVE_WS = False
 else:
+    import relay.ws
     from relay.ws import serve_ws
     HAVE_WS = True
 
@@ -115,6 +125,205 @@ class TestCrossTransport(unittest.TestCase):
         if cls.tcp_thread.is_alive():
             raise AssertionError("TCP test server did not stop")
 
+    def start_auth_server(self, auth_timeout, heartbeat_factory=None):
+        router = Router(
+            ClientRegistry(),
+            MessageStore(),
+            AllowAllAuthenticator(),
+            auth_timeout=auth_timeout,
+            heartbeat_factory=heartbeat_factory,
+        )
+        ready = threading.Event()
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=serve_ws,
+            args=("127.0.0.1", 0, router),
+            kwargs={"ready": ready, "stop": stop},
+            daemon=True,
+        )
+        thread.start()
+        self.assertTrue(ready.wait(2), "WS auth deadline server did not start")
+        return router, ready.port, stop, thread
+
+    def start_heartbeat_server(self, interval=0.1, pong_deadline=0.3):
+        return self.start_auth_server(
+            5.0,
+            make_heartbeat_factory(
+                interval=interval,
+                pong_deadline=pong_deadline,
+                resolution=0.02,
+            ),
+        )
+
+    def test_ws_connection_socket_gets_the_bounded_write_deadline(self):
+        # websockets' sync send() takes no timeout, so the bound must land on
+        # the underlying socket of every accepted connection.
+        applied = []
+        real = relay.ws.set_write_deadline
+
+        def record(sock, seconds):
+            applied.append((sock, seconds))
+            real(sock, seconds)
+
+        router = Router(ClientRegistry(), MessageStore(), AllowAllAuthenticator())
+        ready, stop = threading.Event(), threading.Event()
+        with patch.object(relay.ws, "set_write_deadline", record):
+            thread = threading.Thread(
+                target=serve_ws,
+                args=("127.0.0.1", 0, router),
+                kwargs={"ready": ready, "stop": stop, "write_deadline": 4.0},
+                daemon=True,
+            )
+            thread.start()
+            self.assertTrue(ready.wait(5))
+            client = ws_connect(f"ws://127.0.0.1:{ready.port}")
+            try:
+                client.send(json.dumps(auth_message("WebBound")))
+                self.assertEqual(
+                    json.loads(client.recv(timeout=5))["type"], "AUTH_SUCCESS"
+                )
+            finally:
+                client.close()
+                stop.set()
+                thread.join(5)
+
+        self.assertEqual(len(applied), 1)
+        sock, seconds = applied[0]
+        self.assertEqual(seconds, 4.0)
+        self.assertIsInstance(sock, socket.socket)
+
+    def test_answering_ws_client_keeps_its_session_and_reports_rtt(self):
+        router, port, stop, thread = self.start_heartbeat_server()
+        client = WSWireClient(port)
+        try:
+            client.send(auth_message("WebHealthy"))
+            client_id = client.receive_matching(
+                lambda message: message["type"] == "AUTH_SUCCESS"
+            )["id"]
+
+            for _ in range(3):
+                ping = client.receive_matching(
+                    lambda message: message["type"] == "PING", timeout=3
+                )
+                client.send(make_pong_response(ping["ping_id"]))
+
+            self.assertEqual(router.registry.ids(), [client_id])
+            snapshot = router.heartbeat_snapshot(router.registry.get(client_id))
+            self.assertGreaterEqual(snapshot["pongs_matched"], 2)
+            self.assertIsNotNone(snapshot["rtt_ms"])
+            self.assertEqual(snapshot["transport"], "ws")
+        finally:
+            client.close()
+            stop.set()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+
+    def test_silent_ws_client_is_removed_within_the_heartbeat_bound(self):
+        router, port, stop, thread = self.start_heartbeat_server(
+            interval=0.1, pong_deadline=0.2
+        )
+        ws = ws_connect(f"ws://127.0.0.1:{port}")
+        try:
+            ws.send(json.dumps(auth_message("WebSilent")))
+            started = time.monotonic()
+            seen = []
+            while True:
+                message = json.loads(ws.recv(timeout=3))
+                seen.append(message["type"])
+                if message["type"] == "ERROR":
+                    break
+            self.assertIn("PING", seen)
+            self.assertEqual(message["code"], "HEARTBEAT_TIMEOUT")
+            self.assertEqual(message["request_type"], "PING")
+            self.assertTrue(message["fatal"])
+            with self.assertRaises(ConnectionClosed):
+                ws.recv(timeout=2)
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual(router.registry.ids(), [])
+        finally:
+            ws.close()
+            stop.set()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+
+    def test_silent_ws_client_is_closed_at_auth_deadline(self):
+        router, port, stop, thread = self.start_auth_server(0.15)
+        ws = ws_connect(f"ws://127.0.0.1:{port}")
+        started = time.monotonic()
+        try:
+            error = json.loads(ws.recv(timeout=2))
+            self.assertEqual(error["code"], "AUTH_TIMEOUT")
+            self.assertIsNone(error["request_type"])
+            self.assertIsNone(error["request_id"])
+            self.assertTrue(error["fatal"])
+            self.assertLess(time.monotonic() - started, 1.5)
+            with self.assertRaises(ConnectionClosed):
+                ws.recv(timeout=1)
+            self.assertEqual(router.registry.ids(), [])
+        finally:
+            ws.close()
+            stop.set()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+
+    def test_failed_ws_auth_closes_and_new_connection_can_retry(self):
+        router, port, stop, thread = self.start_auth_server(1.0)
+        failed = ws_connect(f"ws://127.0.0.1:{port}")
+        retry = None
+        try:
+            message = auth_message("WebAlice")
+            message["password"] = "wrong password"
+            failed.send(json.dumps(message))
+            error = json.loads(failed.recv(timeout=2))
+            self.assertEqual(error["code"], "AUTH_FAILED")
+            self.assertEqual(error["detail"], "authentication failed")
+            self.assertTrue(error["fatal"])
+            with self.assertRaises(ConnectionClosed):
+                failed.recv(timeout=1)
+            self.assertEqual(router.registry.ids(), [])
+
+            retry = ws_connect(f"ws://127.0.0.1:{port}")
+            retry.send(json.dumps(auth_message("WebAlice")))
+            self.assertEqual(json.loads(retry.recv(timeout=2))["type"],
+                             "AUTH_SUCCESS")
+        finally:
+            failed.close()
+            if retry is not None:
+                retry.close()
+            stop.set()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+
+    def test_authenticated_ws_client_survives_auth_deadline(self):
+        _, port, stop, thread = self.start_auth_server(0.15)
+        client = WSWireClient(port)
+        try:
+            client.send(auth_message("WebAlive"))
+            success = client.receive_matching(
+                lambda message: message["type"] == "AUTH_SUCCESS"
+            )
+            client_id = success["id"]
+            client.receive_matching(
+                lambda message: message["type"] == "CLIENT_LIST"
+            )
+            threading.Event().wait(0.25)
+            client.send({
+                "type": "DM",
+                "id": "ws-after-auth-deadline",
+                "to": client_id,
+                "body": "still connected",
+                "reply_to": None,
+            })
+            delivered = client.receive_matching(
+                lambda message: message["type"] == "DM"
+            )
+            self.assertEqual(delivered["body"], "still connected")
+        finally:
+            client.close()
+            stop.set()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+
     def test_bidirectional_dm_and_receipts(self):
         tsock = None
         ws = None
@@ -169,27 +378,41 @@ class TestCrossTransport(unittest.TestCase):
             wid = ws_recv("AUTH_SUCCESS")["id"]
 
             # WebSocket -> TCP, including both receipt directions.
-            ws.send(json.dumps({"type": "DM", "id": "w1", "from": wid,
+            ws.send(json.dumps({"type": "DM", "id": "w1",
                                 "to": aid, "body": "hi from browser",
                                 "reply_to": None}))
             dm = tcp_recv("DM")
             self.assertEqual((dm["body"], dm["from"]),
                              ("hi from browser", wid))
-            self.assertEqual(ws_recv("ACK_DELIVERED")["msg_id"], "w1")
-            tsock.sendall(encode_frame({"type": "ACK_READ", "msg_id": "w1"}))
-            self.assertEqual(ws_recv("ACK_READ")["msg_id"], "w1")
+            accepted = ws_recv("DM_OUTCOME")
+            self.assertEqual((accepted["msg_id"], accepted["outcome"]),
+                             ("w1", "ACCEPTED"))
+            delivered = ws_recv("DM_OUTCOME")
+            self.assertEqual((delivered["msg_id"], delivered["outcome"]),
+                             ("w1", "DELIVERED"))
+            tsock.sendall(encode_frame(make_ack_read_request("w1")))
+            read = ws_recv("DM_OUTCOME")
+            self.assertEqual((read["msg_id"], read["outcome"]),
+                             ("w1", "READ"))
 
             # TCP -> WebSocket proves the shared router works both ways.
             tsock.sendall(encode_frame({"type": "DM", "id": "t1",
-                                        "from": aid, "to": wid,
+                                        "to": wid,
                                         "body": "hi from terminal",
                                         "reply_to": None}))
             dm = ws_recv("DM")
             self.assertEqual((dm["body"], dm["from"]),
                              ("hi from terminal", aid))
-            self.assertEqual(tcp_recv("ACK_DELIVERED")["msg_id"], "t1")
-            ws.send(json.dumps({"type": "ACK_READ", "msg_id": "t1"}))
-            self.assertEqual(tcp_recv("ACK_READ")["msg_id"], "t1")
+            accepted = tcp_recv("DM_OUTCOME")
+            self.assertEqual((accepted["msg_id"], accepted["outcome"]),
+                             ("t1", "ACCEPTED"))
+            delivered = tcp_recv("DM_OUTCOME")
+            self.assertEqual((delivered["msg_id"], delivered["outcome"]),
+                             ("t1", "DELIVERED"))
+            ws.send(json.dumps(make_ack_read_request("t1")))
+            read = tcp_recv("DM_OUTCOME")
+            self.assertEqual((read["msg_id"], read["outcome"]),
+                             ("t1", "READ"))
         finally:
             if ws is not None:
                 ws.close()
@@ -251,7 +474,6 @@ class TestCrossTransport(unittest.TestCase):
                 client.send({
                     "type": "DM",
                     "id": f"group-ring-{index}",
-                    "from": ids[index],
                     "to": ids[(index + 1) % len(ids)],
                     "body": f"message from group member {index}",
                     "reply_to": None,
@@ -276,22 +498,19 @@ class TestCrossTransport(unittest.TestCase):
                     )
                 )
                 self.assertEqual(dm["from"], ids[sender_index])
-                recipient.send({"type": "ACK_READ", "msg_id": message_id})
+                recipient.send(make_ack_read_request(message_id))
 
             for sender_index, client in enumerate(clients):
                 message_id = f"group-ring-{sender_index}"
-                client.receive_matching(
-                    lambda message, expected=message_id: (
-                        message["type"] == "ACK_DELIVERED"
-                        and message["msg_id"] == expected
+                for expected_outcome in ("ACCEPTED", "DELIVERED", "READ"):
+                    client.receive_matching(
+                        lambda message, expected=message_id,
+                               outcome=expected_outcome: (
+                            message["type"] == "DM_OUTCOME"
+                            and message["msg_id"] == expected
+                            and message["outcome"] == outcome
+                        )
                     )
-                )
-                client.receive_matching(
-                    lambda message, expected=message_id: (
-                        message["type"] == "ACK_READ"
-                        and message["msg_id"] == expected
-                    )
-                )
         finally:
             for client in clients:
                 client.close()
@@ -301,6 +520,8 @@ class TestCrossTransport(unittest.TestCase):
         try:
             ws.send(b'{"type":"EXIT"}')
             response = json.loads(ws.recv(timeout=5))
+            self.assertEqual(validate_server_message(response), response)
+            self.assertEqual(response["server_seq"], 1)
             self.assertEqual(response["type"], "ERROR")
             self.assertEqual(response["code"], "PROTOCOL")
             self.assertIn("must be text", response["detail"])
@@ -312,8 +533,32 @@ class TestCrossTransport(unittest.TestCase):
         try:
             ws.send("[" * 2000 + "0" + "]" * 2000)
             response = json.loads(ws.recv(timeout=5))
+            self.assertEqual(validate_server_message(response), response)
+            self.assertEqual(response["server_seq"], 1)
             self.assertEqual(response["type"], "ERROR")
             self.assertEqual(response["code"], "PROTOCOL")
+        finally:
+            ws.close()
+
+    def test_non_string_message_types_receive_stamped_protocol_errors(self):
+        ws = ws_connect(f"ws://127.0.0.1:{self.ws_ready.port}")
+        try:
+            for sequence, message_type in enumerate(([], {}, None, True), 1):
+                with self.subTest(message_type=message_type):
+                    ws.send(json.dumps({"type": message_type}))
+                    response = json.loads(ws.recv(timeout=5))
+                    self.assertEqual(validate_server_message(response), response)
+                    self.assertEqual(response["type"], "ERROR")
+                    self.assertEqual(response["code"], "PROTOCOL")
+                    self.assertIsNone(response["request_type"])
+                    self.assertIsNone(response["request_id"])
+                    self.assertFalse(response["fatal"])
+                    self.assertEqual(response["server_seq"], sequence)
+
+            ws.send(json.dumps(auth_message("Recovered")))
+            success = json.loads(ws.recv(timeout=5))
+            self.assertEqual(success["type"], "AUTH_SUCCESS")
+            self.assertEqual(success["server_seq"], 5)
         finally:
             ws.close()
 

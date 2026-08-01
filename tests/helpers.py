@@ -1,6 +1,7 @@
 """Shared authentication fixtures for transport and router tests."""
 
 from relay.auth import AuthDecision
+from relay.protocol import make_auth_request
 
 TEST_PASSWORD = "correct horse battery staple"
 
@@ -16,9 +17,5 @@ class AllowAllAuthenticator:
         return AuthDecision(True, username.casefold())
 
 
-def auth_message(username: str) -> dict[str, str]:
-    return {
-        "type": "AUTH",
-        "username": username,
-        "password": TEST_PASSWORD,
-    }
+def auth_message(username: str) -> dict[str, int | str]:
+    return make_auth_request(username, TEST_PASSWORD)

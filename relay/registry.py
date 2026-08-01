@@ -1,14 +1,15 @@
-"""Client identity and connected-session bookkeeping.
+"""Client identity, outbound connection state, and live-session bookkeeping."""
+from __future__ import annotations
 
-Each authenticated client receives a unique identifier composed of its
-account name and a random numeric suffix. ClientRegistry owns that identity
-and the ID-to-session lookup used for directed message delivery.
-"""
 import re
 import secrets
 import threading
+import time
+from collections.abc import Callable
 
-_NAME_RE = re.compile(r"[^A-Za-z0-9_-]")   # allowed name characters
+from relay.protocol import stamp_server_message
+
+_NAME_RE = re.compile(r"[^A-Za-z0-9_-]")
 _MAX_NAME = 16
 MAX_CLIENTS = 1000
 
@@ -18,26 +19,92 @@ class RegistryFullError(RuntimeError):
 
 
 class ClientSession:
-    """One connected client, transport-agnostic.
+    """Transport-independent state and ordered server outbound boundary."""
 
-    Transport layers for TCP and WebSocket subclass this and
-    implement send()/close(). Everything above the transport — router,
-    registry — only ever touches this interface.
-    """
-
-    def __init__(self) -> None:
-        self.id: str | None = None   # assigned after successful AUTH
+    def __init__(
+        self,
+        transport: str,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if transport not in ("tcp", "ws"):
+            raise ValueError("transport must be 'tcp' or 'ws'")
+        self.id: str | None = None
         self.peer: str | None = None
+        self.connection_id = secrets.token_urlsafe(12)
+        self.transport = transport
 
-    def send(self, msg: dict) -> None:
-        raise NotImplementedError
+        self._clock = clock
+        self.connected_at_monotonic = clock()
+        self.authenticated_at_monotonic: float | None = None
+        self.closed_at_monotonic: float | None = None
+        self.last_inbound_monotonic = self.connected_at_monotonic
+        self.connected_event = threading.Event()
+        self.connected_event.set()
+        self.authenticated_event = threading.Event()
+        self.closed_event = threading.Event()
+
+        # Phase 1 scaffolding; heartbeat workers are introduced in Phase 4.
+        self.outstanding_ping_id: str | None = None
+        self.ping_sent_monotonic: float | None = None
+        self.heartbeat_rtt_ms: float | None = None
+
+        self._next_outbound_sequence = 1
+        self._wire_lock = threading.Lock()
+
+    @property
+    def next_outbound_sequence(self) -> int:
+        with self._wire_lock:
+            return self._next_outbound_sequence
+
+    @property
+    def last_outbound_sequence(self) -> int:
+        with self._wire_lock:
+            return self._next_outbound_sequence - 1
+
+    def note_inbound(self) -> None:
+        self.last_inbound_monotonic = self._clock()
+
+    def mark_authenticated(self) -> None:
+        if self.authenticated_at_monotonic is None:
+            self.authenticated_at_monotonic = self._clock()
+            self.authenticated_event.set()
+
+    def send_server(self, message: dict) -> dict:
+        """Stamp, validate, and write in successful physical-wire order."""
+        with self._wire_lock:
+            if self.closed_event.is_set():
+                raise OSError("session is closed")
+            sequence = self._next_outbound_sequence
+            stamped = stamp_server_message(message, sequence)
+            self._send_wire(stamped)
+            self._next_outbound_sequence = sequence + 1
+            return stamped
+
+    def send(self, message: dict) -> dict:
+        """Compatibility alias; server code should call ``send_server``."""
+        return self.send_server(message)
 
     def close(self) -> None:
+        """Serialize close against writes and make it idempotent."""
+        with self._wire_lock:
+            if self.closed_event.is_set():
+                return
+            try:
+                self._close_wire()
+            finally:
+                self.closed_at_monotonic = self._clock()
+                self.closed_event.set()
+
+    def _send_wire(self, message: dict) -> None:
+        raise NotImplementedError
+
+    def _close_wire(self) -> None:
         pass
 
 
 class ClientRegistry:
-    """Thread-safe map of client-id -> live session."""
+    """Thread-safe map of client-id to live session."""
 
     def __init__(self, max_clients: int = MAX_CLIENTS) -> None:
         if (
@@ -47,17 +114,12 @@ class ClientRegistry:
             or max_clients > MAX_CLIENTS
         ):
             raise ValueError(f"max_clients must be between 1 and {MAX_CLIENTS}")
-        self._sessions: dict[str, ClientSession] = {}
+        self._sessions: dict[str, ClientSession | None] = {}
         self._max_clients = max_clients
         self._lock = threading.Lock()
 
     def assign_id(self, name: str) -> str:
-        """Sanitize requested name, append #NNNN, retry until unique.
-
-        Bounded: try random suffixes, then fall back to a linear scan
-        so exhaustion of the 4-digit suffix space fails loudly instead
-        of spinning forever while holding the lock.
-        """
+        """Sanitize the requested name and reserve a unique ``name#NNNN``."""
         clean = _NAME_RE.sub("", name)[:_MAX_NAME] or "anon"
         with self._lock:
             if len(self._sessions) >= self._max_clients:
@@ -65,16 +127,15 @@ class ClientRegistry:
                     f"client capacity {self._max_clients} reached"
                 )
             for _ in range(64):
-                cid = f"{clean}#{secrets.randbelow(10000):04d}"
-                if cid not in self._sessions:
-                    # Reserve immediately so concurrent joins can't collide.
-                    self._sessions[cid] = None  # placeholder until add()
-                    return cid
-            for n in range(10000):
-                cid = f"{clean}#{n:04d}"
-                if cid not in self._sessions:
-                    self._sessions[cid] = None
-                    return cid
+                client_id = f"{clean}#{secrets.randbelow(10000):04d}"
+                if client_id not in self._sessions:
+                    self._sessions[client_id] = None
+                    return client_id
+            for suffix in range(10000):
+                client_id = f"{clean}#{suffix:04d}"
+                if client_id not in self._sessions:
+                    self._sessions[client_id] = None
+                    return client_id
             raise RuntimeError(f"no free id suffix for name {clean!r}")
 
     def add(self, session: ClientSession) -> None:
@@ -93,4 +154,8 @@ class ClientRegistry:
 
     def ids(self) -> list[str]:
         with self._lock:
-            return sorted(k for k, v in self._sessions.items() if v is not None)
+            return sorted(
+                client_id
+                for client_id, session in self._sessions.items()
+                if session is not None
+            )
