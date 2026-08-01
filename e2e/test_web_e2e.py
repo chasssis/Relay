@@ -329,8 +329,16 @@ class PausableProxy:
                     pass
 
     def cut(self):
-        """Close every live stream; new connections still work (unpaused)."""
-        self.paused.clear()
+        """Close every live stream; new connections still work (unpaused).
+
+        Order matters: the sockets must be dead BEFORE the pumps are
+        unpaused. A pump parked in the pause loop with held bytes polls
+        `paused` every 20ms; unpausing first opens a window where such a
+        pump wakes between clear() and close() and forwards the "stranded"
+        bytes to the server after all — observed as dm.accepted becoming 1
+        when the clear->close gap is widened. Closing first means a woken
+        pump can only die on sendall(), which is the promised semantics.
+        """
         with self._lock:
             pairs, self._pairs = self._pairs, []
         for client, upstream in pairs:
@@ -339,6 +347,7 @@ class PausableProxy:
                     peer.close()
                 except OSError:
                     pass
+        self.paused.clear()
 
     def stop(self):
         self._stopping.set()
@@ -865,6 +874,15 @@ class TestConnectionLossLeavesUnknown(BrowserE2E):
         # Explicit retry: Bob's identity survived (his connection never
         # dropped), so the retry sends immediately — under a new id, exactly
         # once, while the UNKNOWN record keeps its state as local evidence.
+        # The stranded DM's id only ever existed in the browser (the server
+        # never saw it), so the new-id property must be checked against the
+        # page's own record; `byMsgId` is a top-level binding in chat.js and
+        # is therefore reachable from an evaluated script in the same realm.
+        # This is the ONE place in the whole corpus where retryMessage itself
+        # performs the send — the Node tests only exercise its refusal path,
+        # then re-send through the composer, which mints a fresh id anyway.
+        stranded_ids = page.evaluate("() => Object.keys(byMsgId)")
+        self.assertEqual(len(stranded_ids), 1)
         retry = (page.locator("#messages li.me", has_text="stranded in flight")
                  .locator("button.retry"))
         retry.click()
@@ -872,6 +890,11 @@ class TestConnectionLossLeavesUnknown(BrowserE2E):
             lambda m: m["type"] == "DM" and m["body"] == "stranded in flight"
         )
         self.assertTrue(delivered["id"])
+        self.assertNotEqual(
+            delivered["id"], stranded_ids[0],
+            "the explicit retry reused the stranded message's id; a retry "
+            "must always be a NEW message under a NEW id",
+        )
         self.assertEqual(
             server.snapshot()["counters"].get("dm.accepted"), 1,
             "the retry must be the first and only DM the server accepted",
