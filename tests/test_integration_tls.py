@@ -101,3 +101,63 @@ class TestTLS(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(CERT.exists() and KEY.exists(), "run certs/make_certs.py")
+class TestTLSNegatives(unittest.TestCase):
+    """Certificate verification must actually reject, not merely succeed.
+
+    The happy path above proves TLS works. It cannot show that a wrong,
+    untrusted, or mismatched certificate is refused, which is the property that
+    makes the transport worth anything.
+    """
+
+    def start(self):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(CERT), str(KEY))
+        router = Router(ClientRegistry(), MessageStore(), AllowAllAuthenticator())
+        ready, stop = threading.Event(), threading.Event()
+        thread = threading.Thread(
+            target=serve_tcp, args=("127.0.0.1", 0, router),
+            kwargs={"ssl_context": context, "ready": ready, "stop": stop},
+            daemon=True,
+        )
+        thread.start()
+        self.assertTrue(ready.wait(5))
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(stop.set)
+        return ready.port
+
+    def connect(self, port, client_context, server_hostname="localhost"):
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(raw.close)
+        return client_context.wrap_socket(raw, server_hostname=server_hostname)
+
+    def test_an_untrusted_certificate_is_rejected(self):
+        # Default trust store: our self-signed dev cert is not in it.
+        port = self.start()
+        context = ssl.create_default_context()
+
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            self.connect(port, context)
+
+    def test_a_hostname_mismatch_is_rejected(self):
+        # The cert has SANs for localhost and 127.0.0.1 only.
+        port = self.start()
+        context = ssl.create_default_context(cafile=str(CERT))
+
+        with self.assertRaises(ssl.SSLCertVerificationError) as raised:
+            self.connect(port, context, server_hostname="wrong.example.com")
+
+        self.assertIn("hostname mismatch", str(raised.exception).lower())
+
+    def test_the_correct_certificate_and_hostname_are_accepted(self):
+        # The positive control: without it the two tests above could pass
+        # because nothing works at all.
+        port = self.start()
+        context = ssl.create_default_context(cafile=str(CERT))
+
+        sock = self.connect(port, context)
+
+        self.assertIsNotNone(sock.getpeercert())
+        sock.close()

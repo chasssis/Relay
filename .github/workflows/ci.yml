@@ -46,3 +46,31 @@ jobs:
             grep '^  SKIPPED' /tmp/suite.log || true
             exit 1
           fi
+
+  # The SO_SNDTIMEO write deadline has a deliberate Windows/POSIX branch whose
+  # win32 arm has never run anywhere but a developer machine. A documented
+  # behaviour resting on one manual run is a claim, not evidence.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: python -m pip install --requirement requirements.txt
+      - run: python certs/make_certs.py
+      - name: Run the suite with no skips
+        shell: bash
+        run: |
+          python selftest.py 2>&1 | tee suite.log
+          summary="$(grep '^summary:' suite.log)"
+          echo "$summary"
+          if ! echo "$summary" | grep -q ' 0 skipped,'; then
+            echo "::error::$summary - a skipped test is a test that cannot fail."
+            grep '^  SKIPPED' suite.log || true
+            exit 1
+          fi

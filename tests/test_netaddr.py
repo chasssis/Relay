@@ -155,5 +155,63 @@ class TestPostBindEnforcement(unittest.TestCase):
         self.assertIsInstance(failure[0], RuntimeError)
         self.assertIn("non-loopback", str(failure[0]))
 
+
+class TestEveryListenerEnforcesPostBind(unittest.TestCase):
+    """A future listener must fail a test rather than ship unguarded.
+
+    A single bind-collector would need cross-thread plumbing for no security
+    gain today, but the trap is structural: the WS listener shipped without the
+    post-bind check because it was added one listener at a time. This
+    enumerates them, so the fourth one has to opt out deliberately.
+    """
+
+    LISTENERS = (
+        ("relay.tcp", "serve_tcp"),
+        ("relay.ws", "serve_ws"),
+    )
+
+    def test_every_listener_accepts_require_loopback(self):
+        import importlib
+        import inspect
+
+        for module_name, func_name in self.LISTENERS:
+            with self.subTest(listener=func_name):
+                module = importlib.import_module(module_name)
+                signature = inspect.signature(getattr(module, func_name))
+                self.assertIn(
+                    "require_loopback", signature.parameters,
+                    f"{func_name} has no post-bind loopback gate",
+                )
+
+    def test_every_listener_re_checks_the_bound_address(self):
+        import importlib
+        import inspect
+
+        for module_name, func_name in self.LISTENERS:
+            with self.subTest(listener=func_name):
+                module = importlib.import_module(module_name)
+                source = inspect.getsource(getattr(module, func_name))
+                # The check must consult what was actually bound, not the
+                # argument, which is the whole point of a post-bind re-check.
+                self.assertIn("bound_address(", source, func_name)
+                self.assertIn("is_loopback_address(", source, func_name)
+
+    def test_the_enumeration_covers_every_serve_function_in_the_tree(self):
+        # If a new serve_* listener appears, this fails until it is either
+        # added above or deliberately excluded.
+        import pkgutil
+        import importlib
+
+        import relay
+
+        found = set()
+        for info in pkgutil.iter_modules(relay.__path__):
+            module = importlib.import_module(f"relay.{info.name}")
+            for name in dir(module):
+                if name.startswith("serve_"):
+                    found.add((f"relay.{info.name}", name))
+
+        self.assertEqual(found, set(self.LISTENERS))
+
 if __name__ == "__main__":
     unittest.main()

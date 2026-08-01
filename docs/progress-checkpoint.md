@@ -61,9 +61,21 @@ happened here, and only the exit code caught it. Leaks are also
 timing-dependent, so a leaked worker can pass nine runs and crash the tenth —
 which reads as flake rather than as the defect it is. `selftest.py` now
 snapshots `threading.enumerate()` around every test and fails the test that
-leaked, by name. It immediately found a real ordering bug: `serve_ws` signalled
-its readiness event *before* creating its stop-watcher thread, so "ready" did
-not mean ready.
+leaked, by name.
+
+**Correction to an earlier claim in this document.** Its first run flagged
+`serve_ws`, which signalled its readiness event *before* creating its
+stop-watcher thread. That was reported here, and in the phase report, as "a real
+ordering bug in production code" — and it is not. Production `serve_ws` never
+passes a `stop` event (`server.py:295-306`), so the stop-watcher exists only in
+test harnesses, and Phase 3 item 9's bind-and-abort semantics were never
+affected. The accurate statement is narrower: the readiness event's contract was
+looser than the guard assumed, and tightening it removed a false positive. The
+ordering is still worth fixing, but it did not falsify a completed criterion.
+
+This correction is itself recorded in the defect table, because of how it
+happened: an unverified claim was amplified on each pass by two reviewers before
+anyone checked whether production reaches that path.
 
 **Skips are a first-class number.** A skipped test is a test that cannot fail,
 which puts it in the same bucket as a vacuous assertion. The browser tests —

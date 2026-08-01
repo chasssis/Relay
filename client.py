@@ -65,6 +65,9 @@ FATAL_ERROR_CODES = frozenset({"AUTH_FAILED", "UNSUPPORTED_VERSION"})
 # A server that violates the protocol gets a bounded number of chances, since
 # a repeatedly broken peer is not going to be fixed by reconnecting to it.
 MAX_PROTOCOL_FAILURES = 2
+# Outgoing history is evidence, so it is bounded like everything else
+# in this project rather than growing for the process lifetime.
+MAX_OUTGOING_HISTORY = 500
 
 _OUTCOME_TRANSITIONS = {
     "PENDING": frozenset({"ACCEPTED", "DELIVERED", "READ", "FAILED", "UNKNOWN"}),
@@ -210,11 +213,14 @@ class ReconnectPolicy:
 class OutgoingHistory:
     """Outgoing DMs and their monotonic outcomes, preserved across reconnects."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_records: int = MAX_OUTGOING_HISTORY) -> None:
+        if max_records < 1:
+            raise ValueError("max_records must be at least 1")
         self._lock = threading.Lock()
         self._records: dict[str, dict] = {}
         self._numbers: dict[int, str] = {}
         self._counter = 0
+        self._max_records = max_records
 
     def add(self, msg: dict) -> dict | None:
         """Record a DM before it is written; a very fast receipt may race it."""
@@ -225,7 +231,41 @@ class OutgoingHistory:
             record = {**msg, "outcome": "PENDING", "number": self._counter}
             self._records[msg["id"]] = record
             self._numbers[self._counter] = msg["id"]
+            self._evict_locked()
             return record
+
+    def _evict_locked(self) -> None:
+        """Bound the history without discarding what the user might retry.
+
+        A plain capped deque would be wrong twice over. ``.retry <n>`` resolves
+        a *number* to a record, so evicting by insertion order silently
+        renumbers nothing but does delete the target of a number the user is
+        still being shown; and the records most worth keeping are exactly the
+        ones a naive cap drops first — a FAILED or UNKNOWN message the user is
+        about to retry is older than the successful traffic that displaced it.
+
+        So eviction is by *outcome* first: settled records (DELIVERED, READ)
+        carry no outstanding action and go first, oldest first. Retryable and
+        in-flight records are only evicted once nothing settled remains, which
+        keeps the cap honest without quietly removing the retry the user was
+        told they could perform. Numbers are never reused.
+        """
+        excess = len(self._records) - self._max_records
+        if excess <= 0:
+            return
+        settled = [
+            record for record in self._records.values()
+            if record["outcome"] not in RETRYABLE_OUTCOMES
+            and record["outcome"] not in NONTERMINAL_OUTCOMES
+        ]
+        others = [
+            record for record in self._records.values()
+            if record not in settled
+        ]
+        for record in (sorted(settled, key=lambda r: r["number"])
+                       + sorted(others, key=lambda r: r["number"]))[:excess]:
+            self._records.pop(record["id"], None)
+            self._numbers.pop(record["number"], None)
 
     def discard(self, msg_id: str) -> None:
         with self._lock:
@@ -736,11 +776,35 @@ class ClientController:
                 if self.shutdown.is_set():
                     return
                 continue
+            if command["type"] == "DM" and not self._recipient_is_current(
+                command["to"], session
+            ):
+                continue
             session.send(command)
             if command["type"] == "EXIT":
                 session.exited = True
                 self.shutdown.set()
                 return
+
+    def _recipient_is_current(self, to: str, session: ClientSession) -> bool:
+        """Refuse to address a peer id that is not in *this* roster.
+
+        Peer ids are connection-scoped. A command typed during backoff is
+        queued and executes against the *next* generation, where the old
+        ``username#NNNN`` may belong to nobody — or to somebody else. Sending
+        anyway is a confidentiality failure, not a usability wrinkle, so `.msg`
+        and `.reply` get the same guard `.retry` already had. The browser is
+        unaffected because it disables composing while disconnected; this is
+        the terminal's equivalent.
+        """
+        if to in session.roster():
+            return True
+        _print_safe(
+            f"! {_sanitize_terminal_text(to)} is not connected now — that id "
+            "was from an earlier connection and may belong to someone else. "
+            "Use .list and address a current client."
+        )
+        return False
 
     def _run_local(self, command: dict, session: ClientSession) -> None:
         action = command["action"]

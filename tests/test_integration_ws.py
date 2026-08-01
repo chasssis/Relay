@@ -1,4 +1,5 @@
 """Bidirectional integration coverage between WebSocket and TCP clients."""
+import inspect
 import json
 import socket
 import threading
@@ -22,7 +23,7 @@ from relay.tcp import serve_tcp
 from tests.helpers import AllowAllAuthenticator, auth_message
 
 try:
-    from websockets.exceptions import ConnectionClosed
+    from websockets.exceptions import ConnectionClosed, InvalidStatus
     from websockets.sync.client import connect as ws_connect
 except ImportError:
     serve_ws = None
@@ -574,3 +575,77 @@ class TestCrossTransport(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAVE_WS, "pip install websockets")
+class TestOriginAllowlist(unittest.TestCase):
+    """Cross-Site WebSocket Hijacking defence, previously untested.
+
+    server.py passes an explicit Origin allowlist to serve_ws. Nothing
+    exercised it, so the one control standing between a hostile page and an
+    authenticated relay session rested on a library default nobody had checked.
+    """
+
+    ALLOWED = ["http://localhost:8080", "http://127.0.0.1:8080"]
+
+    def start(self, origins):
+        router = Router(ClientRegistry(), MessageStore(), AllowAllAuthenticator())
+        ready, stop = threading.Event(), threading.Event()
+        thread = threading.Thread(
+            target=serve_ws, args=("127.0.0.1", 0, router),
+            kwargs={"ready": ready, "stop": stop, "origins": origins},
+            daemon=True,
+        )
+        thread.start()
+        self.assertTrue(ready.wait(5))
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(stop.set)
+        return ready.port
+
+    def connect(self, port, origin):
+        return ws_connect(
+            f"ws://127.0.0.1:{port}",
+            additional_headers={"Origin": origin} if origin else None,
+        )
+
+    def test_an_allowed_origin_connects(self):
+        port = self.start(self.ALLOWED)
+
+        for origin in self.ALLOWED:
+            with self.subTest(origin=origin):
+                client = self.connect(port, origin)
+                client.send(json.dumps(auth_message("Alice")))
+                self.assertEqual(
+                    json.loads(client.recv(timeout=5))["type"], "AUTH_SUCCESS"
+                )
+                client.close()
+
+    def test_a_hostile_origin_is_refused(self):
+        port = self.start(self.ALLOWED)
+
+        for origin in ("http://evil.example", "https://localhost:8080",
+                       "http://localhost:9999", "null"):
+            with self.subTest(origin=origin):
+                # Refused at the HTTP handshake, before any Relay message
+                # exists. Verified non-vacuous: with origins=None every one of
+                # these connects, so the allowlist is what rejects them.
+                with self.assertRaises(InvalidStatus):
+                    self.connect(port, origin)
+
+    def test_a_missing_origin_is_refused_when_an_allowlist_is_set(self):
+        # A non-browser client sends no Origin. With an allowlist configured,
+        # that must not be a way around it.
+        port = self.start(self.ALLOWED)
+
+        with self.assertRaises(InvalidStatus):
+            self.connect(port, None)
+
+    def test_the_production_default_allowlist_is_not_wildcard(self):
+        # The value server.py actually passes when --ws-origin is not given.
+        import server
+
+        source = inspect.getsource(server.main)
+        self.assertIn('"http://localhost:8080"', source)
+        self.assertIn('"http://127.0.0.1:8080"', source)
+        self.assertNotIn('origins = ["*"]', source)
+        self.assertNotIn("origins=None", source)

@@ -1291,3 +1291,120 @@ class TestPeerRecheck(unittest.TestCase):
 
         self.assertEqual(controller._connect.call_count, 1)
         self.assertIn("nope", out.getvalue())
+
+
+class TestBoundedHistory(unittest.TestCase):
+    """Bounded like everything else, without discarding retryable evidence."""
+
+    def filled(self, cap, outcomes):
+        history = OutgoingHistory(max_records=cap)
+        for index, outcome in enumerate(outcomes, start=1):
+            history.add(make_dm_request("Bob#1", f"b{index}",
+                                        message_id=f"m-{index}"))
+            if outcome:
+                history.apply(f"m-{index}", outcome)
+        return history
+
+    def test_history_is_bounded(self):
+        history = self.filled(5, ["READ"] * 20)
+
+        alive = [n for n in range(1, 21) if history.by_number(n)]
+        self.assertEqual(len(alive), 5)
+
+    def test_settled_records_are_evicted_before_retryable_ones(self):
+        # The naive cap drops oldest-first, which is exactly backwards: a
+        # FAILED message the user is about to retry is older than the
+        # successful traffic that displaced it.
+        history = OutgoingHistory(max_records=3)
+        history.add(make_dm_request("Bob#1", "failed one", message_id="keep"))
+        history.apply("keep", "FAILED")
+        for index in range(10):
+            history.add(make_dm_request("Bob#1", "ok", message_id=f"ok-{index}"))
+            history.apply(f"ok-{index}", "READ")
+
+        survivor = history.get("keep")
+
+        self.assertIsNotNone(survivor, "the retryable record was evicted")
+        self.assertEqual(survivor["outcome"], "FAILED")
+
+    def test_a_retryable_record_stays_reachable_by_its_number(self):
+        # .retry <n> resolves a number, so surviving the cap is not enough:
+        # the number the user was shown must still resolve.
+        history = OutgoingHistory(max_records=3)
+        history.add(make_dm_request("Bob#1", "unknown one", message_id="keep"))
+        history.mark_unknown()
+        number = history.get("keep")["number"]
+        for index in range(10):
+            history.add(make_dm_request("Bob#1", "ok", message_id=f"ok-{index}"))
+            history.apply(f"ok-{index}", "DELIVERED")
+
+        self.assertEqual(history.by_number(number)["id"], "keep")
+
+    def test_in_flight_records_also_outlive_settled_ones(self):
+        history = OutgoingHistory(max_records=2)
+        history.add(make_dm_request("Bob#1", "pending", message_id="inflight"))
+        for index in range(6):
+            history.add(make_dm_request("Bob#1", "ok", message_id=f"ok-{index}"))
+            history.apply(f"ok-{index}", "READ")
+
+        self.assertIsNotNone(history.get("inflight"))
+
+    def test_numbers_are_never_reused_after_eviction(self):
+        history = self.filled(2, ["READ"] * 6)
+
+        history.add(make_dm_request("Bob#1", "new", message_id="new"))
+
+        self.assertEqual(history.get("new")["number"], 7)
+
+    def test_the_cap_must_be_positive(self):
+        with self.assertRaises(ValueError):
+            OutgoingHistory(max_records=0)
+
+
+class TestStaleRecipientGuard(unittest.TestCase):
+    """`.msg` gets the guard `.retry` already had."""
+
+    def setUp(self):
+        self.history = OutgoingHistory()
+        self.controller = ClientController(
+            "127.0.0.1", 12000, "alice", "password", history=self.history,
+        )
+        self.sock = FakeSocket()
+        self.session = ClientSession(self.sock, self.history)
+        self.session.identity = "Alice#1"
+        self.session._clients[:] = ["Alice#1", "Bob#2"]
+
+    def sent_dms(self):
+        return [m for m in self.sock.messages() if m["type"] == "DM"]
+
+    def run_line(self, line):
+        self.controller.lines.put(line)
+        self.session.stop_event.set()      # one pass through the loop
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.controller._run_commands(self.session)
+        return output.getvalue()
+
+    def test_a_current_recipient_is_sent(self):
+        self.controller.lines.put(".msg Bob#2 hello")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            threading.Timer(0.2, self.session.stop_event.set).start()
+            self.controller._run_commands(self.session)
+
+        self.assertEqual(len(self.sent_dms()), 1)
+
+    def test_a_stale_recipient_is_refused_not_delivered(self):
+        # The confidentiality case: a command typed during backoff runs against
+        # the NEXT generation, where this id may belong to somebody else.
+        self.controller.lines.put(".msg Gone#9999 secret")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            threading.Timer(0.2, self.session.stop_event.set).start()
+            self.controller._run_commands(self.session)
+
+        self.assertEqual(self.sent_dms(), [])
+        self.assertIn("is not connected now", output.getvalue())
+        self.assertNotIn("secret", "".join(
+            str(m) for m in self.sock.messages()
+        ))
