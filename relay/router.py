@@ -11,6 +11,7 @@ import weakref
 from collections.abc import Callable
 
 from relay.auth import Authenticator
+from relay.faults import NoFaultInjector
 from relay.protocol import (
     CODE_AUTH_FAILED,
     CODE_AUTH_REQUIRED,
@@ -49,6 +50,7 @@ class Router:
         clock: Callable[[], float] = time.monotonic,
         heartbeat_factory: Callable[[ClientSession, "Router"], object] | None = None,
         observability=None,
+        faults=None,
     ) -> None:
         if not math.isfinite(auth_timeout) or auth_timeout <= 0:
             raise ValueError("auth_timeout must be a positive finite number")
@@ -61,6 +63,9 @@ class Router:
         # they never observe; server.py supplies the production factory.
         self._heartbeat_factory = heartbeat_factory
         self._observability = observability
+        # Default is a no-op; server.py arms a real injector only
+        # after the post-bind loopback check succeeds.
+        self.faults = faults or NoFaultInjector()
         self._lock = threading.Lock()
         # Serialize send-versus-close per session without letting a slow
         # transport hold the global state lock.
@@ -136,6 +141,11 @@ class Router:
             self._observe_send_action(session, send_action)
         if delivery is not None:
             recipient, routed, sender, msg_id, recipient_id = delivery
+            # Counted here and nowhere else: this is the write that delivers a
+            # DM to its recipient. The ACCEPTED outcome above and any forwarded
+            # READ are writes to a *client* but not deliveries, and counting
+            # them would fire the one-shot on an invisible message.
+            self._maybe_inject_delivery_failure(recipient, msg_id)
             if self._send(recipient, routed):
                 if self.store.mark_delivered(msg_id):
                     self._send(sender, make_dm_outcome(msg_id, "DELIVERED"))
@@ -225,6 +235,31 @@ class Router:
             connection_id=session.connection_id,
             transport=session.transport,
         )
+
+    def _maybe_inject_delivery_failure(
+        self, recipient: ClientSession, msg_id: str
+    ) -> None:
+        """Close the recipient before its write, so the real path runs.
+
+        No fake error is returned: the socket is closed and the ordinary
+        send-failure handling produces the eviction and the correlated
+        DM_OUTCOME/FAILED exactly as a genuine peer failure would.
+        """
+        if not self.faults.enabled:
+            return
+        if not self.faults.should_fail(recipient.connection_id):
+            return
+        self._observe(
+            "fault", "injected",
+            connection_id=recipient.connection_id,
+            transport=recipient.transport,
+            identity=recipient.id,
+            msg_id=msg_id,
+            code=CODE_DELIVERY_FAILED,
+            detail="one-shot delivery failure injected before the write",
+            severity="warning",
+        )
+        self._close(recipient)
 
     def _observe_send_action(self, session: ClientSession, send_action) -> None:
         """Report the outcome or error a dispatched message produced."""

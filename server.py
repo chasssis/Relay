@@ -16,12 +16,17 @@ from queue import Empty, Queue
 import threading
 
 from relay.auth import Authenticator, JsonAuditLog, PasswordStore
+from relay.faults import NoFaultInjector, OneShotDeliveryFailure
 from relay.heartbeat import (
     DEFAULT_INTERVAL,
     DEFAULT_PONG_DEADLINE,
     make_heartbeat_factory,
 )
-from relay.netaddr import describe_binding, is_loopback_host
+from relay.netaddr import (
+    describe_binding,
+    is_loopback_address,
+    is_loopback_host,
+)
 from relay.observability import ObservabilityHub, ObservabilityServer
 from relay.registry import ClientRegistry
 from relay.router import Router
@@ -159,6 +164,20 @@ def main() -> None:
         help="seconds a client has to answer a PING with a matching PONG",
     )
     parser.add_argument(
+        "--enable-local-fault-injection",
+        action="store_true",
+        help="permit deterministic fault injection. Loopback binds only, and "
+             "incompatible with --dangerously-allow-insecure-remote.",
+    )
+    parser.add_argument(
+        "--fail-delivery-on",
+        type=int,
+        default=None,
+        metavar="N",
+        help="close the recipient immediately before the Nth valid DM "
+             "delivery, once. Requires --enable-local-fault-injection.",
+    )
+    parser.add_argument(
         "--observe-port",
         type=int,
         default=None,
@@ -202,6 +221,33 @@ def main() -> None:
         print(f"! insecure mode: TLS disabled, loopback only "
               f"({describe_binding(args.host, args.port)})")
 
+    faults_requested = (
+        args.enable_local_fault_injection or args.fail_delivery_on is not None
+    )
+    if faults_requested:
+        # Both flags, always. Either alone is a misconfiguration, not a default.
+        if not args.enable_local_fault_injection:
+            parser.error(
+                "--fail-delivery-on requires --enable-local-fault-injection"
+            )
+        if args.fail_delivery_on is None:
+            parser.error(
+                "--enable-local-fault-injection requires --fail-delivery-on N"
+            )
+        if args.fail_delivery_on < 1:
+            parser.error("--fail-delivery-on must be 1 or greater")
+        if insecure_remote_ok:
+            parser.error(
+                "fault injection cannot be combined with "
+                "--dangerously-allow-insecure-remote"
+            )
+        for label, host in (("relay", args.host),):
+            if not is_loopback_host(host, args.port):
+                parser.error(
+                    "fault injection requires a loopback "
+                    f"{label} bind, not {describe_binding(host, args.port)}"
+                )
+
     try:
         store = PasswordStore.from_file(args.users)
     except ValueError as exc:
@@ -214,6 +260,7 @@ def main() -> None:
         store,
         audit=_audit_sink(Path(args.audit_log), hub),
     )
+    # Deliberately NOT armed yet: see the post-bind arming below.
     router = Router(
         ClientRegistry(),
         MessageStore(),
@@ -276,10 +323,35 @@ def main() -> None:
             )
         print(f"[observe] read-only dashboard on "
               f"http://127.0.0.1:{observer.port} (loopback only)")
+    def arm_faults(bound_host: str) -> None:
+        """Arm only once the *bound* address is confirmed loopback.
+
+        Ordering is the whole point: parse -> pre-flight resolve -> bind ->
+        getsockname() confirms loopback -> arm. Arming on the strength of the
+        pre-flight alone would rebuild the DNS TOCTOU that Phase 8 closed, in
+        the one feature that must never be reachable on a remote bind.
+        """
+        if not faults_requested:
+            return
+        if not is_loopback_address(bound_host):
+            raise RuntimeError(
+                "refusing to arm fault injection on non-loopback bind "
+                f"{bound_host}"
+            )
+        router.faults = OneShotDeliveryFailure(args.fail_delivery_on)
+        print(f"[faults] {router.faults.describe()} (loopback only)")
+        if hub is not None:
+            hub.publish(
+                "fault", "armed",
+                detail=router.faults.describe(),
+                severity="warning",
+            )
+
     try:
         serve_tcp(
             args.host, args.port, router,
             ssl_context=ssl_context,
+            on_bound=arm_faults,
             # Re-checked against the address actually bound: DNS can move
             # between the argument check above and the bind below.
             require_loopback=args.insecure and not insecure_remote_ok,

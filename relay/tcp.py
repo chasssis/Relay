@@ -160,7 +160,8 @@ def serve_tcp(host: str, port: int, router: Router,
               ssl_context=None, ready: threading.Event | None = None,
               stop: threading.Event | None = None,
               write_deadline: float = DEFAULT_WRITE_DEADLINE,
-              require_loopback: bool = False) -> None:
+              require_loopback: bool = False,
+              on_bound=None) -> None:
     """Run a blocking thread-per-client listener."""
     listener = socket.socket(
         address_family(host, port), socket.SOCK_STREAM
@@ -176,6 +177,11 @@ def serve_tcp(host: str, port: int, router: Router,
                 "refusing to serve plaintext on non-loopback address "
                 f"{bound_address(listener)}"
             )
+        if on_bound is not None:
+            # Called with the address actually bound, after the loopback
+            # re-check above, so a caller can gate dangerous features on the
+            # real binding rather than on the string it asked for.
+            on_bound(bound_address(listener))
         listener.listen()
         if stop is not None:
             listener.settimeout(0.1)

@@ -42,6 +42,7 @@ in memory. Therefore, the server host and its private key are trusted.
 | TLS private-key theft | Key is ignored by Git and remains on server | The development key is unencrypted on disk. Host compromise exposes it. |
 | Audit disclosure/tampering | Audit records omit passwords and message bodies | Logs contain usernames, peer addresses, and timestamps and need filesystem protection. |
 | Observability disclosure | Dashboard is disabled by default, loopback-only with no remote-bind option, GET-only, `Host`-header checked against loopback before dispatch, and publishes an allowlisted set of fields that structurally excludes passwords and bodies | Anyone with loopback access or an SSH forward sees identities, connection ids, and counters. |
+| Fault injection abuse | Disabled by default; requires BOTH `--enable-local-fault-injection` and `--fail-delivery-on N`; every relay bind address must resolve to loopback AND the address actually bound is re-checked before the injector is armed; incompatible with `--dangerously-allow-insecure-remote`; one-shot and self-disarming | An operator who can already run the server with these flags can drop one delivery on a loopback deployment. The dashboard can display that a fault fired but has no endpoint that can arm one. |
 | Server compromise | Small dependency set, strict input handling, no persistent messages | Server compromise defeats transport confidentiality because the server is trusted. |
 
 ## Terminal control-sequence injection

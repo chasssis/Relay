@@ -208,6 +208,84 @@ class TestServerStartup(unittest.TestCase):
         self.assertEqual(insecure["severity"], "error")
         self.assertIn("REMOTE", insecure["detail"])
 
+    def test_fault_injection_requires_both_flags(self):
+        message = self.expect_error(
+            "--insecure", "--no-ws", "--host", "127.0.0.1",
+            "--fail-delivery-on", "2",
+        )
+        self.assertIn("requires --enable-local-fault-injection", message)
+
+        message = self.expect_error(
+            "--insecure", "--no-ws", "--host", "127.0.0.1",
+            "--enable-local-fault-injection",
+        )
+        self.assertIn("requires --fail-delivery-on", message)
+
+    def test_fault_injection_requires_a_loopback_bind(self):
+        for host in ("0.0.0.0", "10.0.0.5", "::"):
+            with self.subTest(host=host):
+                message = self.expect_error(
+                    "--no-ws", "--host", host,
+                    "--enable-local-fault-injection", "--fail-delivery-on", "2",
+                )
+                self.assertIn("requires a loopback", message)
+
+    def test_fault_injection_is_incompatible_with_the_dangerous_override(self):
+        # The Phase 8 seam, deliberately left open until faults.py existed.
+        message = self.expect_error(
+            "--no-ws", "--insecure", "--host", "10.0.0.5",
+            "--dangerously-allow-insecure-remote",
+            "--enable-local-fault-injection", "--fail-delivery-on", "2",
+        )
+
+        self.assertIn("cannot be combined with", message)
+        self.assertIn("--dangerously-allow-insecure-remote", message)
+
+    def test_fault_injection_rejects_a_non_positive_trigger(self):
+        for value in ("0", "-1"):
+            with self.subTest(value=value):
+                message = self.expect_error(
+                    "--insecure", "--no-ws", "--host", "127.0.0.1",
+                    "--enable-local-fault-injection", "--fail-delivery-on", value,
+                )
+                self.assertIn("must be 1 or greater", message)
+
+    def test_faults_are_disabled_by_default(self):
+        router = self.run_main()
+
+        self.assertFalse(router.faults.enabled)
+
+    def test_the_injector_is_armed_only_after_the_bind_is_confirmed(self):
+        # Ordering: parse -> pre-flight resolve -> bind -> getsockname confirms
+        # loopback -> arm. Arming on the pre-flight alone would rebuild the DNS
+        # TOCTOU that Phase 8 closed, in the feature that must never be
+        # reachable remotely.
+        captured = self.run_raw(
+            "--insecure", "--no-ws", "--host", "127.0.0.1",
+            "--enable-local-fault-injection", "--fail-delivery-on", "2",
+        )
+        router = captured["router"]
+        on_bound = captured["kwargs"]["on_bound"]
+
+        # serve_tcp was patched out, so nothing has been bound yet.
+        self.assertFalse(router.faults.enabled)
+
+        on_bound("127.0.0.1")
+        self.assertTrue(router.faults.enabled)
+        self.assertTrue(router.faults.armed)
+
+    def test_arming_refuses_a_non_loopback_bound_address(self):
+        captured = self.run_raw(
+            "--insecure", "--no-ws", "--host", "127.0.0.1",
+            "--enable-local-fault-injection", "--fail-delivery-on", "2",
+        )
+
+        # DNS moved between the pre-flight check and the bind.
+        with self.assertRaisesRegex(RuntimeError, "non-loopback"):
+            captured["kwargs"]["on_bound"]("10.0.0.5")
+
+        self.assertFalse(captured["router"].faults.enabled)
+
     def test_non_positive_timings_are_rejected_before_startup(self):
         for flag in ("--auth-timeout", "--heartbeat-interval", "--heartbeat-timeout"):
             for value in ("0", "-1", "nan", "abc"):
