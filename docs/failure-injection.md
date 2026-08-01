@@ -66,7 +66,7 @@ the count.
 | 1 | Record environment | table above filled in | `⟨capture⟩` |
 | 2 | Alice (terminal) and Bob (browser) authenticate | both in roster with heartbeat RTT visible on the dashboard | `⟨capture⟩` |
 | 3 | Baseline DM 1, Alice → Bob | terminal shows `ACCEPTED → DELIVERED → READ` for msg `⟨capture: DM1 id⟩` | `⟨capture⟩` |
-| 4 | DM 2, Alice → Bob | injector fires once: `fault_injected` on the dashboard; Bob's socket closes before the delivery write | `⟨capture⟩` |
+| 4 | DM 2, Alice → Bob | injector fires once: `fault.injected` on the dashboard; Bob's socket closes before the delivery write | `⟨capture⟩` |
 | 5 | Alice's outcome for DM 2 | correlated `DM_OUTCOME/FAILED`, code `DELIVERY_FAILED`, retryable | `⟨capture⟩` |
 | 6 | Bob's browser | bounded backoff: `reconnecting in Ns (attempt 1/8)`, then automatic reauthentication | `⟨capture⟩` |
 | 7 | Bob returns | NEW connection-scoped id (`⟨capture: old id⟩` → `⟨capture: new id⟩`); DM 2 was **not** resent | `⟨capture⟩` |
