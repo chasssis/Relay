@@ -76,6 +76,38 @@ this is deliberate. The guarantee is that one message cannot clear or rewrite
 the terminal, change its title, ring the bell, forge extra output lines, or
 visually reorder text.
 
+Sanitized output is printed through `_print_safe()`, which keeps the
+narrow-console encoding fallback. This matters beyond cosmetics: Python writes
+to an interactive Windows console through `WriteConsoleW` and handles any
+Unicode, but once stdout is redirected — which is exactly how a terminal
+transcript is captured — it falls back to the locale encoding and raises on
+anything outside it. A `UnicodeEncodeError` raised on the receiver thread is
+caught by neither the `OSError` nor the `ProtocolError` handler, so without the
+fallback a single emoji in a message body would end the connection generation
+mid-capture.
+
+### What is deliberately not escaped
+
+Non-bidi invisible format characters — zero-width space and joiners
+(U+200B–U+200D), word joiner (U+2060), BOM (U+FEFF), and the tag characters
+(U+E0000–U+E007F) — pass through. They cannot drive a terminal; their only
+plausible abuse is spoofing an identity by making two different strings look
+alike.
+
+**That safety depends on a specific invariant elsewhere**: `USERNAME_RE` in
+`relay/auth.py` is `^[A-Za-z0-9_-]{1,32}$`, and `relay/registry.py` builds a
+connection-scoped id by stripping everything outside `[A-Za-z0-9_-]` and
+appending `#NNNN`. No format character can therefore reach a username or a peer
+id, which is where an invisible character would actually enable impersonation.
+Message bodies are the only remaining exposure, and there the impact is purely
+visual. **If the username character set is ever widened, this reasoning stops
+holding and the sanitizer must be extended to cover invisible format
+characters.**
+
+Escaping is also not injective: a body containing the literal text `\x1b`
+renders identically to a real ESC. This is cosmetic — neither can break a line
+or forge output — so no attempt is made to distinguish them.
+
 
 ## Bounded write deadline
 

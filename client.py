@@ -125,8 +125,18 @@ def _receipt_marker(count: int) -> str:
     return ticks
 
 
-def _print_receipt(text: str) -> None:
-    """Print receipt context without failing on a narrow console encoding."""
+def _print_safe(text: str) -> None:
+    """Print without failing on a narrow console encoding.
+
+    Python writes to an interactive Windows console through WriteConsoleW and
+    copes with any Unicode, but the moment stdout is redirected it falls back to
+    the locale encoding (cp1252 here) and raises. Redirection is exactly how the
+    terminal transcript is captured, and a UnicodeEncodeError raised on the
+    receiver thread is caught by neither the OSError nor the ProtocolError
+    handler, so one emoji in a message body would take the whole connection
+    generation down mid-capture. Every line carrying remote text goes through
+    here, not only receipts.
+    """
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
     try:
         safe_text = text.encode(encoding).decode(encoding)
@@ -311,7 +321,7 @@ class ClientSession:
             return list(self._clients)
 
     def show_roster(self) -> None:
-        print("* online: " + ", ".join(
+        _print_safe("* online: " + ", ".join(
             _sanitize_terminal_text(client_id) for client_id in self.roster()
         ))
 
@@ -336,11 +346,11 @@ class ClientSession:
         except ProtocolError as exc:
             # Malformed server data is a connection-level failure, not a
             # reason to dump a background-thread traceback on the terminal.
-            print(f"\n[protocol error: {_sanitize_terminal_text(exc)}]")
+            _print_safe(f"\n[protocol error: {_sanitize_terminal_text(exc)}]")
             self.auth_code = "PROTOCOL"
         except OSError as exc:
             if not self.stop_event.is_set():
-                print(f"\n[connection lost: {_sanitize_terminal_text(exc)}]")
+                _print_safe(f"\n[connection lost: {_sanitize_terminal_text(exc)}]")
         finally:
             # Wakes the command controller even when no one types another
             # console line after the receive side dies.
@@ -354,20 +364,20 @@ class ClientSession:
         message_type = msg["type"]
         if message_type == "AUTH_SUCCESS":
             self.identity = msg["id"]
-            print(f"* you are {_sanitize_terminal_text(msg['id'])}")
+            _print_safe(f"* you are {_sanitize_terminal_text(msg['id'])}")
             self.authenticated.set()
             self.auth_complete.set()
         elif message_type == "AUTH_FAILED":
             self.auth_error = msg["detail"]
             self.auth_code = msg["code"]
-            print(f"! {_sanitize_terminal_text(msg['code'])}: "
+            _print_safe(f"! {_sanitize_terminal_text(msg['code'])}: "
                   f"{_sanitize_terminal_text(msg['detail'])}")
             self.auth_complete.set()
             self.stop_event.set()
         elif message_type == "CLIENT_LIST":
             with self._state_lock:
                 self._clients[:] = msg["clients"]
-            print("* online: " + ", ".join(
+            _print_safe("* online: " + ", ".join(
                 _sanitize_terminal_text(client_id)
                 for client_id in msg["clients"]
             ))
@@ -386,7 +396,7 @@ class ClientSession:
 
             if msg["reply_to"]:
                 if original is None:
-                    print("    > [original missing: "
+                    _print_safe("    > [original missing: "
                           f"{_sanitize_terminal_text(msg['reply_to'])}]")
                 else:
                     original_sender = original.get("from")
@@ -395,9 +405,9 @@ class ClientSession:
                         if original_sender in (None, self.identity)
                         else original_sender
                     )
-                    print(f"    > {_sanitize_terminal_text(author)}: "
+                    _print_safe(f"    > {_sanitize_terminal_text(author)}: "
                           f"{_sanitize_terminal_text(original['body'])}")
-            print(f"[{number}] {_sanitize_terminal_text(msg['from'])}: "
+            _print_safe(f"[{number}] {_sanitize_terminal_text(msg['from'])}: "
                   f"{_sanitize_terminal_text(msg['body'])}")
 
             # Displaying the DM is the definition of "read" in this terminal
@@ -410,7 +420,7 @@ class ClientSession:
             # user typing a command.
             self.send(make_pong_response(msg["ping_id"]))
         elif message_type == "ERROR":
-            print(f"! {_sanitize_terminal_text(msg['code'])}: "
+            _print_safe(f"! {_sanitize_terminal_text(msg['code'])}: "
                   f"{_sanitize_terminal_text(msg['detail'])}")
             self.auth_code = msg["code"]
             if not self.authenticated.is_set():
@@ -431,7 +441,7 @@ class ClientSession:
                 and msg["code"] == "DUPLICATE_MESSAGE_ID"
                 and record["outcome"] != "PENDING"
             ):
-                _print_receipt(
+                _print_safe(
                     "    [!] duplicate attempt rejected "
                     f"({_sanitize_terminal_text(msg['code'])}: "
                     f"{_sanitize_terminal_text(msg['detail'])}; message "
@@ -450,14 +460,14 @@ class ClientSession:
                        f"{_sanitize_terminal_text(msg['detail'])})")
         msg_id = _sanitize_terminal_text(msg["msg_id"])
         if record is None:
-            _print_receipt(f"    {receipt} (message {msg_id})")
+            _print_safe(f"    {receipt} (message {msg_id})")
         else:
             suffix = (
                 f" — .retry {record['number']}"
                 if outcome in RETRYABLE_OUTCOMES
                 else ""
             )
-            _print_receipt(f"    {receipt} (message {msg_id} -> "
+            _print_safe(f"    {receipt} (message {msg_id} -> "
                            f"{_sanitize_terminal_text(record['to'])}: "
                            f"{_sanitize_terminal_text(record['body'])}){suffix}")
 
@@ -569,7 +579,7 @@ class ClientController:
         try:
             sock = self._connect(self.host, self.port, self.use_tls, self.cafile)
         except (OSError, ProtocolError) as exc:
-            print(f"! connection error: {_sanitize_terminal_text(exc)}")
+            _print_safe(f"! connection error: {_sanitize_terminal_text(exc)}")
             return self.reconnect
 
         session = ClientSession(sock, self.history)
@@ -588,7 +598,7 @@ class ClientController:
             self.policy.note_online()
             self._run_commands(session)
         except (OSError, ProtocolError) as exc:
-            print(f"! connection error: {_sanitize_terminal_text(exc)}")
+            _print_safe(f"! connection error: {_sanitize_terminal_text(exc)}")
         finally:
             session.stop_event.set()
             self._shutdown_socket(sock)
@@ -624,7 +634,7 @@ class ClientController:
 
     def _mark_in_flight_unknown(self) -> None:
         for record in self.history.mark_unknown():
-            _print_receipt(
+            _print_safe(
                 f"    [?] unknown (message {_sanitize_terminal_text(record['id'])}"
                 f" -> {_sanitize_terminal_text(record['to'])}: "
                 f"{_sanitize_terminal_text(record['body'])}) — outcome lost "
@@ -718,7 +728,7 @@ class ClientController:
         if record["to"] not in session.roster():
             # Recipient ids are connection-scoped: after a reconnect the old id
             # may belong to nobody, or worse, to somebody else.
-            print(f"! {_sanitize_terminal_text(record['to'])} is not connected "
+            _print_safe(f"! {_sanitize_terminal_text(record['to'])} is not connected "
                   f"now — resend with: .msg <id> "
                   f"{_sanitize_terminal_text(record['body'])}")
             return

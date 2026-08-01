@@ -646,6 +646,50 @@ class TestTerminalSanitization(unittest.TestCase):
         self.assertIn("Ev\\x1b[2Je#2", rendered)
         self.assertIn("bo\\x07dy", rendered)
 
+    def narrow_stdout(self):
+        """Model a redirected stdout on Windows: locale encoding, strict."""
+        raw = io.BytesIO()
+        return raw, io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+
+    def test_unencodable_body_does_not_kill_the_receiver(self):
+        # Capturing the terminal transcript redirects stdout, at which point
+        # Python drops to cp1252 and a single emoji would otherwise raise
+        # UnicodeEncodeError — which neither the OSError nor the ProtocolError
+        # handler catches, taking the whole connection generation down.
+        session = ClientSession(RecordingSocket())
+        raw, stdout = self.narrow_stdout()
+
+        with patch("sys.stdout", stdout):
+            session.display({
+                "type": "DM", "id": "m-1", "from": "Bob#2", "to": "Alice#1",
+                "body": "emoji 🙂 and 日本語", "reply_to": None,
+            })
+            stdout.flush()
+
+        rendered = raw.getvalue().decode("cp1252")
+        self.assertIn("Bob#2", rendered)
+        self.assertFalse(session.stop_event.is_set())
+
+    def test_unencodable_roster_identity_and_error_survive_redirection(self):
+        session = ClientSession(RecordingSocket())
+        raw, stdout = self.narrow_stdout()
+
+        with patch("sys.stdout", stdout):
+            session.display({"type": "AUTH_SUCCESS", "id": "Alice🙂#1"})
+            session.display({
+                "type": "CLIENT_LIST", "clients": ["Alice🙂#1", "日本#2"],
+                "roster_version": 1,
+            })
+            session.show_roster()
+            session.display({
+                "type": "ERROR", "code": "PROTOCOL", "detail": "bad 🙂 input",
+                "request_type": None, "request_id": None, "fatal": False,
+            })
+            stdout.flush()
+
+        rendered = raw.getvalue().decode("cp1252")
+        self.assertEqual(len(rendered.strip().splitlines()), 4)
+
     def test_sanitized_receipts_still_survive_a_narrow_console(self):
         session = ClientSession(RecordingSocket())
         session.send(make_dm_request("Bob#2", "café\x1b[2J", message_id="m-1"))
