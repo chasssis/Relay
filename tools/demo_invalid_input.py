@@ -6,8 +6,10 @@ Three malformed probes, each on its own fresh throwaway connection:
 2. a JSON message with an unknown type;
 3. an AUTH request carrying an unsupported protocol version.
 
-The demo's step-4 roster guard makes server-side rejection unreachable from
-well-behaved clients, so this tool misbehaves on purpose. The server must
+Demo step 4 leaves no server-side rejection to watch from well-behaved
+clients — the roster guard intercepts the one rejection a correct client
+could still cause, and a correct client never sends malformed frames at
+all — so this tool misbehaves on purpose. The server must
 answer every probe with a correlated fatal ERROR — validated here against
 the strict *server* schema, envelope included — and then close that one
 connection. Probe N+1 connecting successfully is the live proof the server
@@ -33,6 +35,7 @@ sys.path.insert(0, str(ROOT))
 
 from relay.protocol import (  # noqa: E402
     FrameDecoder,
+    ProtocolError,
     encode_frame,
     make_auth_request,
     validate_server_message,
@@ -143,7 +146,10 @@ def main() -> None:
         try:
             run_probe(number, label, payload, code, request_type,
                       args.host, args.port, args.cafile)
-        except (OSError, AssertionError, ConnectionError) as exc:
+        # ProtocolError covers a reply that fails the strict server schema
+        # (or a malformed server frame): that is a probe failure, reported
+        # on the same path as every other one.
+        except (OSError, AssertionError, ConnectionError, ProtocolError) as exc:
             print(f"probe {number}/3 FAILED: {exc}")
             raise SystemExit(1)
     print("all 3 probes drew correlated fatal errors; "

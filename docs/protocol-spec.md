@@ -37,7 +37,7 @@ CONNECTED_UNAUTHENTICATED
     | AUTH + valid credentials
     v
 AUTHENTICATED
-    | EXIT, socket loss, protocol-fatal TCP input
+    | EXIT, socket loss, heartbeat timeout, protocol-fatal TCP input
     v
 CLOSED
 ```

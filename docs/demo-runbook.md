@@ -173,11 +173,13 @@ Each step names the assignment demonstration-checklist item it satisfies.
    (`usage: .msg <id> <text>`).
 
    Optional scripted third layer, if time allows: three malformed frames
-   over a real TLS connection, exercising the server-side validation the
-   roster guard makes unreachable from a well-behaved client. Run from
-   either host; each probe uses its own throwaway connection and no
-   account, so the chatting participants are untouched (output below is
-   the verbatim loopback capture):
+   over a real TLS connection, exercising the framing, type, and version
+   validation in front of the router — server-side rejections no
+   well-behaved client can trigger, complementing the suite-pinned
+   `UNKNOWN_RECIPIENT` layer above. Run from either host; each probe uses
+   its own throwaway connection and no account, so the chatting
+   participants are untouched (output below is the loopback capture; the
+   `target:` line echoes `--host`):
 
    ```console
    python tools/demo_invalid_input.py --host <A-IP>
