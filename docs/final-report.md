@@ -59,8 +59,8 @@ the certificate — never the key — is copied to Host B through a trusted
 channel with SHA-256 fingerprint comparison, and the browser's page origin
 is allowlisted explicitly (`--ws-origin http://<A-IP>:8080`). The exact
 two-host procedure, including preflight and post-demo cleanup, is
-`docs/demo-runbook.md`; its rehearsal-record form captures what was
-observed on the real equipment.
+`docs/demo-runbook.md`; its rehearsal-record form is where the two-host
+observations are recorded rather than assumed.
 
 **Concurrency model.** The server is thread-per-connection with a global
 state lock that is never held during I/O. Writes to one client are
@@ -255,8 +255,8 @@ against the code in both directions.
   `DM_OUTCOME/FAILED: DELIVERY_FAILED` in 0.05 s; the dead session was
   evicted and the roster updated), and how it responded (the browser
   reconnected under backoff as a new identity in 0.88 s; the affected
-  message went `UNKNOWN` and was resent exactly once, under a new id, only
-  on explicit retry).
+  message was never resent automatically, and an explicit retry delivered
+  it exactly once under a new id).
 
 **Defects the process caught** — kept as evidence that the testing was
 adversarial, not ceremonial:
