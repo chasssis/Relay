@@ -1,7 +1,6 @@
 """One-shot delivery-failure injection: what it counts, and that it is real."""
 import json
 import threading
-import time
 import unittest
 
 from relay.faults import NoFaultInjector, OneShotDeliveryFailure

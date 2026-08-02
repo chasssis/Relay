@@ -1,6 +1,6 @@
 # Relay Application Protocol Specification
 
-**Version:** 3.0 draft
+**Version:** 3.0
 **Transport:** TLS over TCP or secure WebSocket (WSS)
 **Encoding:** UTF-8 JSON objects
 

@@ -241,12 +241,11 @@ def main() -> None:
                 "fault injection cannot be combined with "
                 "--dangerously-allow-insecure-remote"
             )
-        for label, host in (("relay", args.host),):
-            if not is_loopback_host(host, args.port):
-                parser.error(
-                    "fault injection requires a loopback "
-                    f"{label} bind, not {describe_binding(host, args.port)}"
-                )
+        if not is_loopback_host(args.host, args.port):
+            parser.error(
+                "fault injection requires a loopback relay bind, "
+                f"not {describe_binding(args.host, args.port)}"
+            )
 
     try:
         store = PasswordStore.from_file(args.users)

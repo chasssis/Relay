@@ -7,11 +7,16 @@ import threading
 import time
 from collections.abc import Callable
 
-from relay.protocol import stamp_server_message
+from relay.protocol import (
+    # One limit, one home: the registry capacity cap and the CLIENT_LIST
+    # wire-validation cap must be the same number, or a full registry could
+    # never broadcast its own roster.
+    MAX_CLIENTS,
+    stamp_server_message,
+)
 
 _NAME_RE = re.compile(r"[^A-Za-z0-9_-]")
 _MAX_NAME = 16
-MAX_CLIENTS = 1000
 
 
 class RegistryFullError(RuntimeError):

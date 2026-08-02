@@ -52,7 +52,7 @@ def parse_command(line: str, last_seen: dict, _sender_id: str) -> dict:
         if len(parts[2]) > MAX_MESSAGE_BODY_LENGTH:
             return _local("error", "message is too long (maximum 4096 characters)")
         return make_dm_request(ref["from"], parts[2], ref["msg_id"])
-    if line == ".msg" or line.startswith(".msg"):
+    if line.startswith(".msg"):
         return _local("error", "usage: .msg <id> <text>")
     return _local(
         "error",
