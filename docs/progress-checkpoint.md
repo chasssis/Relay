@@ -1,5 +1,43 @@
 # Relay v3 — Progress Checkpoint
 
+## Post-Phase 11 — polish, spec parity, demo probes, report (2026-08-01/02)
+
+The closing pass after Phase 11, run as reviewed commits:
+
+- **Polish (`d518f48`).** The deferred README testing section written
+  (core suite, browser E2E, CI, evidence pointers with exact figures);
+  README structure fixed (observability/plaintext sections un-nested from
+  "Origins", plaintext sections merged, quick-start command list
+  completed); four strictly behavior-preserving code cleanups, including
+  `MAX_CLIENTS` unified to one home in `relay/protocol.py`. Two
+  adversarial review passes (pass 1 corrected two README claims; pass 2
+  clean).
+- **Spec parity (`0994b51`).** PING and PONG had been live wire messages
+  with no catalog section since the heartbeat phase — a Requirement 3
+  gap that survived because only the wire-code list was parity-pinned.
+  Both are now documented, plus a legacy section for the never-emitted
+  `AUTH_FAILED` shape, and
+  `test_message_catalog_matches_protocol_types` pins the catalog to
+  `relay.protocol.TYPES` both directions (mutation-verified red in both
+  directions first). Totals 424 → 425.
+- **Demo probes (`d6773cb`).** `tools/demo_invalid_input.py`: three
+  malformed frames over real TLS, each on a throwaway connection,
+  drawing correlated fatal errors validated against the server schema —
+  the server-side invalid-input layer the roster guard makes unreachable
+  from well-behaved clients, now demonstrable live. Optional runbook
+  step added with the verbatim captured output.
+- **Report and coverage.** `docs/final-report.md` — the eight assignment
+  sections, rubric-weighted, written from this checkpoint, with the
+  threat analysis under the template headings, the five implemented
+  Security Menu items claimed explicitly, the defect table, and the
+  unexplained-run disclosure stated exactly as recorded below.
+  `docs/assignment-coverage.md` maps every requirement to
+  implementation, verification, and evidence.
+
+Remaining for the operator: the two-host rehearsal on real hardware
+(fill the runbook's rehearsal-record form) and the
+`docs/evidence/failure-terminal.png` photograph.
+
 ## Phase 11 — Demonstration and assignment alignment
 
 The work backing the assignment's Multi-Host Communication category (20
