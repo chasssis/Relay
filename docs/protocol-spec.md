@@ -87,6 +87,29 @@ intentionally generic to reduce account enumeration.
 {"type":"AUTH_SUCCESS","id":"alice#4821","server_time":"2026-07-30T12:34:56.123456Z","server_seq":1}
 ```
 
+### `AUTH_FAILED` (legacy, never emitted)
+
+**Direction:** server → client
+**Purpose:** Legacy failure shape retained from the v3 migration so a
+client can fail cleanly if it ever receives one. The v3 server reports
+every authentication failure as `ERROR` with code `AUTH_FAILED` and never
+constructs this type; it remains in the server schemas for validation
+tolerance only.
+
+| Required field | Type | Meaning |
+|---|---|---|
+| `type` | string | `"AUTH_FAILED"` |
+| `code` | string | Must be exactly `AUTH_FAILED` |
+| `detail` | string | Bounded generic explanation |
+
+**Success response:** not applicable
+**Error response:** this is itself a failure report; clients treat it as
+fatal for the connection, exactly like `ERROR/AUTH_FAILED`.
+
+```json
+{"type":"AUTH_FAILED","code":"AUTH_FAILED","detail":"authentication failed","server_time":"2026-07-30T12:34:56.123456Z","server_seq":1}
+```
+
 ### `CLIENT_LIST`
 
 **Direction:** server → authenticated clients
@@ -206,6 +229,54 @@ cannot forge or regress message status.
 
 ```json
 {"type":"EXIT","request_id":"e1"}
+```
+
+### `PING`
+
+**Direction:** server → authenticated client
+**Purpose:** Application-level liveness probe. TCP alone can leave a
+half-open connection looking healthy for minutes; an unanswered probe
+bounds that window to one heartbeat interval plus the PONG deadline
+(defaults 15 s + 10 s, configurable with `--heartbeat-interval` and
+`--heartbeat-timeout`). Probing starts only after `AUTH_SUCCESS`.
+
+| Required field | Type | Meaning |
+|---|---|---|
+| `type` | string | `"PING"` |
+| `ping_id` | string | Cryptographically random correlation ID, 1–128 characters |
+
+**Success response:** a `PONG` echoing `ping_id` before the PONG deadline.
+Both clients answer on their receive path, so liveness never depends on
+user input.
+**Error response:** a missed deadline produces a best-effort fatal
+`ERROR/HEARTBEAT_TIMEOUT`, correlated with `request_type` `"PING"` and the
+outstanding `ping_id`, and the session is evicted; remaining clients
+receive a new `CLIENT_LIST`.
+
+```json
+{"type":"PING","ping_id":"3v9lJ2mPUq2VYFO0Rrbz9g","server_time":"2026-07-30T12:35:10.000000Z","server_seq":7}
+```
+
+### `PONG`
+
+**Direction:** authenticated client → server
+**Purpose:** Answer one specific liveness probe.
+
+| Required field | Type | Meaning |
+|---|---|---|
+| `type` | string | `"PONG"` |
+| `ping_id` | string | Echo of the probe's correlation ID |
+
+**Success response:** none on the wire. The server records the round trip;
+when the dashboard is enabled it is published as a `heartbeat.rtt` event
+and the session's RTT column.
+**Error response:** before authentication, a correlated
+`ERROR/AUTH_REQUIRED`. An unmatched or duplicate `ping_id` is deliberately
+ignored — only the outstanding probe keeps a session alive, and a late
+answer is not a protocol failure.
+
+```json
+{"type":"PONG","ping_id":"3v9lJ2mPUq2VYFO0Rrbz9g"}
 ```
 
 ### `ERROR`

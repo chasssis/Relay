@@ -14,6 +14,7 @@ from relay.protocol import (
     MAX_CORRELATION_ID,
     MAX_FRAME,
     PROTOCOL_VERSION,
+    TYPES,
     WIRE_ERROR_CODES,
     FrameDecoder,
     ProtocolError,
@@ -388,6 +389,32 @@ class TestCorrelationAndCodes(unittest.TestCase):
         self.assertEqual(
             documented, WIRE_ERROR_CODES,
             "the documented wire-code catalog does not match WIRE_ERROR_CODES",
+        )
+
+    def test_message_catalog_matches_protocol_types(self):
+        specification = (
+            Path(__file__).resolve().parents[1] / "docs" / "protocol-spec.md"
+        ).read_text(encoding="utf-8")
+        headings = set(re.findall(
+            r"^### `([A-Z][A-Z_]+)`", specification, flags=re.MULTILINE
+        ))
+        for message_type in TYPES:
+            with self.subTest(message_type=message_type):
+                self.assertIn(
+                    message_type, headings,
+                    f"{message_type} is accepted on the wire but has no "
+                    "catalog section in docs/protocol-spec.md",
+                )
+        # Two-sided, like the wire-code parity above: a schema removed from
+        # the source but still documented — or a fabricated section — must
+        # fail here rather than linger. PING and PONG were live wire
+        # messages with no catalog section from the phase that added them
+        # until this test existed, because only the wire-code list was
+        # pinned to the code; the message catalog itself needs the same
+        # latch.
+        self.assertEqual(
+            headings, TYPES,
+            "the documented message catalog does not match the wire schemas",
         )
 
 
