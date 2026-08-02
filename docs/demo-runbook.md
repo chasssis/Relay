@@ -172,6 +172,36 @@ Each step names the assignment demonstration-checklist item it satisfies.
    live. Follow with a bare `.msg` to show the usage-error path
    (`usage: .msg <id> <text>`).
 
+   Optional scripted third layer, if time allows: three malformed frames
+   over a real TLS connection, exercising the server-side validation the
+   roster guard makes unreachable from a well-behaved client. Run from
+   either host; each probe uses its own throwaway connection and no
+   account, so the chatting participants are untouched (output below is
+   the verbatim loopback capture):
+
+   ```console
+   python tools/demo_invalid_input.py --host <A-IP>
+   # target: <A-IP>:12000 (TLS)
+   # probe 1/3: not JSON
+   #     -> ERROR/PROTOCOL (fatal), request_type=None, server_seq=1
+   #     -> detail: 'bad frame body: Expecting value: line 1 column 1 (char 0)'
+   #     -> server closed this connection only
+   # probe 2/3: unknown message type
+   #     -> ERROR/PROTOCOL (fatal), request_type='FLOOD', server_seq=1
+   #     -> detail: "unknown client message type: 'FLOOD'"
+   #     -> server closed this connection only
+   # probe 3/3: unsupported protocol version
+   #     -> ERROR/UNSUPPORTED_VERSION (fatal), request_type='AUTH', server_seq=1
+   #     -> detail: 'unsupported protocol version'
+   #     -> server closed this connection only
+   # all 3 probes drew correlated fatal errors; every reply passed the strict server schema; the server survived every probe
+   ```
+
+   Narrate two things: probe N+1 connecting at all is the live proof the
+   server survived probe N, and the dashboard's recent-events feed
+   (step 6) now shows the three `protocol.error` events the probes
+   produced.
+
 5. **Failure scenario + reliability** *(checklist: reliability mechanism;
    failure handling half 2).* This is the live variant of the captured
    loopback evidence:
