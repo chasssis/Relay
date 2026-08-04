@@ -37,6 +37,10 @@ jobs:
       # while still contributing to a green build. selftest.py prints the count;
       # this asserts it is zero rather than trusting anyone to read it.
       - name: Run the suite with no skips
+        # Explicit so GitHub runs bash with pipefail (as the windows job
+        # already does): without it, tee's exit code would mask a failing
+        # suite and this step would enforce only the skip count.
+        shell: bash
         run: |
           python selftest.py 2>&1 | tee /tmp/suite.log
           summary="$(grep '^summary:' /tmp/suite.log)"

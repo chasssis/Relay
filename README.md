@@ -126,8 +126,8 @@ python certs/make_certs.py
 python selftest.py
 ```
 
-The core suite — 424 tests at the time of writing, reported as
-`summary: 424 run, 0 skipped, 0 failed, 0 errors` — covers authentication and
+The core suite — 425 tests at the time of writing, reported as
+`summary: 425 run, 0 skipped, 0 failed, 0 errors` — covers authentication and
 lockout, protocol validation and framing, routing authorization, replies and
 acknowledgements, TLS negotiation and TCP/WebSocket interoperability,
 heartbeats, the bounded write deadline, reconnect policy, disconnect
