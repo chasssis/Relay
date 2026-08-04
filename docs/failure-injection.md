@@ -37,6 +37,16 @@ captures — not to be the only proof.
 | Fault settings | `--enable-local-fault-injection --fail-delivery-on 2` |
 | Test totals before the run | 424 run, 0 skipped, 0 failed, 0 errors, exit 0 — three consecutive captured runs immediately prior (the last of 18 consecutive clean captured runs; one earlier uncaptured run that day reported 1 error, unreproduced — recorded in the checkpoint) |
 
+> **Commit hashes and the 2026-08-04 history rewrite.** The commit above is
+> the one that existed when this run was captured. The repository history was
+> later rewritten to remove co-author trailers from commit messages, which
+> changed every commit hash while leaving every tree byte-identical. The
+> commit recorded here is now `1aebd0ffdb6b0de0ae340cef356235744b912822`;
+> its content is unchanged. The recorded hashes in this document are
+> deliberately left as captured rather than rewritten to match — an evidence
+> record states what was observed, and the artifact SHA-256 hashes below are
+> unaffected by any of this.
+
 ## Topology and exact commands
 
 Three terminals plus one browser tab, all on loopback TLS:

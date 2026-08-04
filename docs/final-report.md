@@ -284,7 +284,9 @@ retention, the recipient's transport write, and the outcome write back to
 the sender. *How:* `tools/measure_latency.py`, 200 samples after 20
 warmup, over real TLS on loopback, on an otherwise idle machine; every CSV
 row is stamped with commit, platform, and settings
-(`docs/evidence/latency-loopback-tls.{md,csv}`, commit `6322868`).
+(`docs/evidence/latency-loopback-tls.{md,csv}`, captured at the commit then
+hashed `6322868`, now `a21d367` after a later history rewrite that changed
+hashes without changing trees — see the note in the evidence file).
 *Results:*
 
 | Statistic | Send→DELIVERED, loopback TLS |

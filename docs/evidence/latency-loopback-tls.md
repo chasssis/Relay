@@ -17,6 +17,16 @@ and provenance below, stamped by the tool itself.
   (client and server identical, worktree clean)
 - Measured: 2026-08-01T08:08:25Z
 
+> **Commit hashes and the 2026-08-04 history rewrite.** The commit above is
+> the one that existed when this measurement was taken, and the tool stamped
+> it into every row of `latency-loopback-tls.csv`. The repository history was
+> later rewritten to remove co-author trailers from commit messages, changing
+> every commit hash while leaving every tree byte-identical; the commit
+> recorded here is now `a21d367e5b0df4d08dacaa76b8c8eff980a368e8`. Neither
+> this file nor the CSV was edited to match: the CSV is raw tool output, and
+> rewriting 200 stamped provenance values to say something the tool never
+> wrote would corrupt the record it exists to be.
+
 ## Results (200 samples after 20 warmup)
 
 | Statistic | Value |
