@@ -642,7 +642,7 @@ class TestLoopbackOnly(unittest.TestCase):
     def test_wildcard_addresses_are_not_loopback(self):
         # Literals only: a unit test must not depend on live DNS, or offline it
         # passes for the wrong reason.
-        for host in ("0.0.0.0", "::", "", "10.0.0.5", "192.0.2.1"):
+        for host in ("0.0.0.0", "::", "", "203.0.113.5", "192.0.2.1"):
             with self.subTest(host=host):
                 self.assertFalse(is_loopback(host))
 
@@ -653,7 +653,7 @@ class TestLoopbackOnly(unittest.TestCase):
 
     def test_remote_bind_is_rejected(self):
         hub = ObservabilityHub()
-        for host in ("0.0.0.0", "::", "10.0.0.5"):
+        for host in ("0.0.0.0", "::", "203.0.113.5"):
             with self.subTest(host=host):
                 with self.assertRaisesRegex(ValueError, "loopback"):
                     ObservabilityServer(hub, 0, host=host)

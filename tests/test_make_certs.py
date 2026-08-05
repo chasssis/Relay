@@ -31,12 +31,12 @@ class TestSubjectAltName(unittest.TestCase):
     def test_includes_local_and_multi_host_names(self):
         result = subject_alt_name(
             ["localhost", "relay-lab.local"],
-            ["127.0.0.1", "192.168.1.50"],
+            ["127.0.0.1", "192.0.2.50"],
         )
         self.assertEqual(
             result,
             "DNS:localhost,DNS:relay-lab.local,"
-            "IP:127.0.0.1,IP:192.168.1.50",
+            "IP:127.0.0.1,IP:192.0.2.50",
         )
 
     def test_invalid_names_and_addresses_are_rejected(self):

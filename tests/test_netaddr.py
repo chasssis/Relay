@@ -21,7 +21,7 @@ class TestLiteralAddresses(unittest.TestCase):
                 self.assertTrue(is_loopback_address(value), value)
 
     def test_routable_literals_are_rejected(self):
-        for value in ("10.0.0.5", "192.168.1.10", "8.8.8.8", "2001:db8::1",
+        for value in ("203.0.113.5", "192.0.2.10", "198.51.100.8", "2001:db8::1",
                       "169.254.1.1"):
             with self.subTest(value=value):
                 self.assertFalse(is_loopback_address(value), value)
@@ -38,7 +38,7 @@ class TestLiteralAddresses(unittest.TestCase):
         # CPython versions, and CI runs a 3.10/3.12/3.13 matrix.
         self.assertEqual(str(parse_address("::ffff:127.0.0.1")), "127.0.0.1")
         self.assertTrue(is_loopback_address("::ffff:127.0.0.1"))
-        self.assertFalse(is_loopback_address("::ffff:10.0.0.5"))
+        self.assertFalse(is_loopback_address("::ffff:203.0.113.5"))
 
     def test_unparseable_values_fail_closed(self):
         for value in ("", None, "not-an-address", "999.1.1.1", "  "):
@@ -68,9 +68,9 @@ class TestHostResolution(unittest.TestCase):
     def test_every_resolved_address_must_be_loopback(self):
         # The dangerous case: a name that resolves to loopback AND a routable
         # address would pass an `any()` check and smuggle in a remote bind.
-        with self.resolving_to("127.0.0.1", "10.0.0.5"):
+        with self.resolving_to("127.0.0.1", "203.0.113.5"):
             self.assertFalse(is_loopback_host("split-horizon.test"))
-        with self.resolving_to("10.0.0.5", "127.0.0.1"):
+        with self.resolving_to("203.0.113.5", "127.0.0.1"):
             self.assertFalse(is_loopback_host("split-horizon.test"))
 
     def test_unresolvable_hosts_fail_closed(self):

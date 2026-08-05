@@ -91,20 +91,20 @@ endpoint is reachable. Then open `http://127.0.0.1:8080`.
 Generate a certificate containing every hostname or address clients use:
 
 ```console
-python certs/make_certs.py --ip 192.168.1.50 --dns relay.local
+python certs/make_certs.py --ip 192.0.2.50 --dns relay.local
 ```
 
 Start Relay on all interfaces and allow the browser client's exact origin:
 
 ```console
-python server.py --host 0.0.0.0 --ws-origin http://192.168.1.50:8080
+python server.py --host 0.0.0.0 --ws-origin http://192.0.2.50:8080
 ```
 
 Copy only `certs/dev.crt` to terminal-client hosts through a trusted channel.
 Keep `certs/dev.key` on the server. Connect with:
 
 ```console
-python client.py --host 192.168.1.50 --username alice --cafile certs/dev.crt
+python client.py --host 192.0.2.50 --username alice --cafile certs/dev.crt
 ```
 
 The certificate name or IP must match the address passed to `--host`.

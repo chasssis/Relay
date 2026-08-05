@@ -1213,7 +1213,7 @@ class TestInsecureGate(unittest.TestCase):
         return code, stderr.getvalue(), stdout.getvalue(), controller
 
     def test_remote_plaintext_is_refused(self):
-        for host in ("10.0.0.5", "192.168.1.10", "relay.example.com"):
+        for host in ("203.0.113.5", "192.0.2.10", "relay.example.com"):
             with self.subTest(host=host):
                 code, err, _, controller = self.run_main(
                     "--insecure", "--host", host, "--username", "alice"
@@ -1239,7 +1239,7 @@ class TestInsecureGate(unittest.TestCase):
 
     def test_the_override_permits_remote_plaintext_and_warns(self):
         _, _, out, controller = self.run_main(
-            "--insecure", "--host", "10.0.0.5", "--username", "alice",
+            "--insecure", "--host", "203.0.113.5", "--username", "alice",
             "--dangerously-allow-insecure-remote",
         )
 
@@ -1249,7 +1249,7 @@ class TestInsecureGate(unittest.TestCase):
 
     def test_the_override_requires_insecure(self):
         code, err, _, controller = self.run_main(
-            "--host", "10.0.0.5", "--username", "alice",
+            "--host", "203.0.113.5", "--username", "alice",
             "--dangerously-allow-insecure-remote",
         )
 
@@ -1276,7 +1276,7 @@ class TestPeerRecheck(unittest.TestCase):
 
     def test_a_non_loopback_peer_is_refused(self):
         with self.assertRaises(client.InsecurePeerError) as raised:
-            self.connect("10.0.0.5", require_loopback_peer=True)
+            self.connect("203.0.113.5", require_loopback_peer=True)
 
         self.assertIn("non-loopback peer", str(raised.exception))
 
@@ -1284,7 +1284,7 @@ class TestPeerRecheck(unittest.TestCase):
         # Ordering is the whole point: aborting after the AUTH frame would
         # already have leaked the password.
         sock = MagicMock()
-        sock.getpeername.return_value = ("10.0.0.5", 12000)
+        sock.getpeername.return_value = ("203.0.113.5", 12000)
         with patch("socket.create_connection", return_value=sock):
             with self.assertRaises(client.InsecurePeerError):
                 client._connect("h", 1, False, "x", require_loopback_peer=True)
@@ -1300,7 +1300,7 @@ class TestPeerRecheck(unittest.TestCase):
                 self.assertIsNotNone(result)
 
     def test_the_check_is_off_unless_requested(self):
-        _, result = self.connect("10.0.0.5")
+        _, result = self.connect("203.0.113.5")
 
         self.assertIsNotNone(result)
 

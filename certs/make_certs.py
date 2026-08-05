@@ -2,7 +2,7 @@
 
 Examples:
     python certs/make_certs.py
-    python certs/make_certs.py --ip 192.168.1.50 --dns relay-lab.local
+    python certs/make_certs.py --ip 192.0.2.50 --dns relay-lab.local
 
 Requires the OpenSSL CLI. Never use this development certificate in
 production; Relay clients pin it as the only trusted CA for the lab demo.

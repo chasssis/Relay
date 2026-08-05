@@ -4,7 +4,7 @@ This runbook backs the two rubric categories that cannot be earned on one
 machine: **Multi-Host Communication (20 points)** — the assignment states
 "everything running locally on one machine" is not acceptable — and the live
 half of **Final Demonstration (15 points)**. Every command below is exact;
-replace `<A-IP>` with Host A's LAN address (e.g. `192.168.1.50`) and nothing
+replace `<A-IP>` with Host A's LAN address (e.g. `192.0.2.50`) and nothing
 else. Do not mark a step done unless it was observed on the final equipment.
 
 The loopback failure-evidence run (`docs/failure-injection.md`) is the other

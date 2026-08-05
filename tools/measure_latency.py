@@ -4,7 +4,7 @@ Local reproducibility run:
     python tools/measure_latency.py --samples 100 --csv work/local.csv
 
 Required multi-host style:
-    python tools/measure_latency.py --host 192.168.1.50 --port 12000 \
+    python tools/measure_latency.py --host 192.0.2.50 --port 12000 \
         --sender alice --recipient bob --server-commit <full-hash> \
         --samples 100 --csv docs/remote-latency-results.csv
 """

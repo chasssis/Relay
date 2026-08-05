@@ -139,7 +139,7 @@ class TestServerStartup(unittest.TestCase):
         self.assertIn("0.0.0.0", message)
 
     def test_insecure_on_a_routable_bind_is_refused(self):
-        for host in ("10.0.0.5", "192.168.1.10", "::"):
+        for host in ("203.0.113.5", "192.0.2.10", "::"):
             with self.subTest(host=host):
                 message = self.expect_error(
                     "--insecure", "--no-ws", "--host", host
@@ -157,7 +157,7 @@ class TestServerStartup(unittest.TestCase):
     def test_the_dangerous_override_permits_a_remote_plaintext_bind(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             captured = self.run_raw(
-                "--insecure", "--no-ws", "--host", "10.0.0.5",
+                "--insecure", "--no-ws", "--host", "203.0.113.5",
                 "--dangerously-allow-insecure-remote",
             )
 
@@ -198,7 +198,7 @@ class TestServerStartup(unittest.TestCase):
             observer.return_value.port = 12002
             with contextlib.redirect_stdout(io.StringIO()):
                 captured = self.run_raw(
-                    "--insecure", "--no-ws", "--host", "10.0.0.5",
+                    "--insecure", "--no-ws", "--host", "203.0.113.5",
                     "--dangerously-allow-insecure-remote",
                     "--observe-port", "12002",
                 )
@@ -222,7 +222,7 @@ class TestServerStartup(unittest.TestCase):
         self.assertIn("requires --fail-delivery-on", message)
 
     def test_fault_injection_requires_a_loopback_bind(self):
-        for host in ("0.0.0.0", "10.0.0.5", "::"):
+        for host in ("0.0.0.0", "203.0.113.5", "::"):
             with self.subTest(host=host):
                 message = self.expect_error(
                     "--no-ws", "--host", host,
@@ -233,7 +233,7 @@ class TestServerStartup(unittest.TestCase):
     def test_fault_injection_is_incompatible_with_the_dangerous_override(self):
         # The Phase 8 seam, deliberately left open until faults.py existed.
         message = self.expect_error(
-            "--no-ws", "--insecure", "--host", "10.0.0.5",
+            "--no-ws", "--insecure", "--host", "203.0.113.5",
             "--dangerously-allow-insecure-remote",
             "--enable-local-fault-injection", "--fail-delivery-on", "2",
         )
@@ -319,7 +319,7 @@ class TestServerStartup(unittest.TestCase):
 
         # DNS moved between the pre-flight check and the bind.
         with self.assertRaisesRegex(RuntimeError, "non-loopback"):
-            captured["kwargs"]["on_bound"]("10.0.0.5")
+            captured["kwargs"]["on_bound"]("203.0.113.5")
 
         self.assertFalse(captured["router"].faults.enabled)
 

@@ -193,7 +193,7 @@ class TestInsecureGate(unittest.TestCase):
         )
 
     def test_remote_plaintext_is_refused(self):
-        for host in ("10.0.0.5", "relay.example.com"):
+        for host in ("203.0.113.5", "relay.example.com"):
             with self.subTest(host=host):
                 code, err = self.remote(host, "--insecure")
                 self.assertEqual(code, 2)
@@ -201,7 +201,7 @@ class TestInsecureGate(unittest.TestCase):
 
     def test_the_override_requires_insecure(self):
         code, err = self.remote(
-            "10.0.0.5", "--dangerously-allow-insecure-remote"
+            "203.0.113.5", "--dangerously-allow-insecure-remote"
         )
 
         self.assertEqual(code, 2)
@@ -222,7 +222,7 @@ class TestToolPeerRecheck(unittest.TestCase):
         from tools.measure_latency import connect
 
         sock = MagicMock()
-        sock.getpeername.return_value = ("10.0.0.5", 12000)
+        sock.getpeername.return_value = ("203.0.113.5", 12000)
         with patch("socket.create_connection", return_value=sock):
             with self.assertRaisesRegex(ConnectionError, "non-loopback peer"):
                 connect("relay.example.com", 12000, False, Path("unused"),

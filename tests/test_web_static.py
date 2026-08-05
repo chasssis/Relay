@@ -616,8 +616,8 @@ class TestWebStateAndLayout(unittest.TestCase):
             const results = {};
             for (const url of [
               "ws://relay.example.com:12001",
-              "ws://10.0.0.5:12001",
-              "ws://192.168.1.10:12001",
+              "ws://203.0.113.5:12001",
+              "ws://192.0.2.10:12001",
               "ws://[2001:db8::1]:12001",
               "ws://128.0.0.1:12001",
               // The WebSocket constructor runs the URL parser, which resolves
@@ -681,12 +681,12 @@ class TestWebStateAndLayout(unittest.TestCase):
             join();
             sockets[0].emit("error");        // retryable: schedules a reconnect
             const scheduledBefore = timers.size;
-            elements.server.value = "ws://10.0.0.5:12001";
+            elements.server.value = "ws://203.0.113.5:12001";
             runTimers();
             console.log(JSON.stringify({
               reconnectWasScheduled: scheduledBefore > 0,
               noRemoteSocket: sockets.every(
-                (s) => !String(s.url || "").includes("10.0.0.5")
+                (s) => !String(s.url || "").includes("203.0.113.5")
               ),
               socketCount: sockets.length,
             }));
