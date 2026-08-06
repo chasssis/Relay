@@ -303,15 +303,15 @@ Each step names the assignment demonstration-checklist item it satisfies.
 
 | Item | Value |
 |---|---|
-| Rehearsed on final equipment | `⟨capture: date, host names/OS/addresses, Python versions⟩` |
-| Commit | `⟨capture⟩` |
-| Certificate fingerprint verified identical on both hosts | `⟨capture⟩` |
-| Browser WSS trust method that worked | `⟨capture: certutil import or interstitial fallback⟩` |
-| Cross-host DM round trip observed | `⟨capture: msg id, outcome chain⟩` |
-| Immediate eviction on client kill observed | `⟨capture: kill time → roster update time⟩` |
-| Heartbeat eviction on network drop observed | `⟨capture: drop time → roster update time⟩` |
-| Browser reconnect across network drop observed | `⟨capture: attempt count, old id → new id⟩` |
-| Injector refusal on LAN bind observed | `⟨capture: exact error line⟩` |
+| Rehearsed on final equipment | 2026-08-06. Host A: physical PC, Windows 11 Pro 10.0.22631, Python 3.13.2. Host B: VirtualBox VM (bridged adapter), Ubuntu 24.04, Python 3.12. Distinct RFC 1918 addresses on one LAN subnet (real addresses redacted from published evidence per policy; see `docs/evidence/d2/manifest.md`) |
+| Commit | `dc6cb99` (clean tree; `selftest-demo.log`: 425 run, 0 skipped, 0 failed, 0 errors) |
+| Certificate fingerprint verified identical on both hosts | Yes — SHA-256 `d2fc0f8f08f5e72b9ababc943f40cccd301a7683d9440193de33f6598cf80eb3` on both, compared side by side before any client connected |
+| Browser WSS trust method that worked | Interstitial fallback. Firefox's Authorities import of the self-signed leaf did **not** enable WSS; browsing `https://<A-IP>:12001` once → Advanced → accept → `426 Upgrade Required`, then the chat page connected. (`certutil` is Windows-only; Host B is Ubuntu.) |
+| Cross-host DM round trip observed | Message `9e528647-1b11-4518-aa75-fa2b4acbeb6e`, `alice#5268 → bob#8953`, chain `accepted → ✓ delivered → ✓✓ read`; browser DM + quoted `.reply` also observed |
+| Immediate eviction on client kill observed | **Not exercised this rehearsal** — the session exercised the network-drop path instead; run the client-kill variant at the final demo |
+| Heartbeat eviction on network drop observed | Yes — VirtualBox "Cable Connected" unchecked; roster on Host A shrank to `alice#5268` within the heartbeat interval + PONG deadline window (~25 s observed) |
+| Browser reconnect across network drop observed | Yes — bounded backoff banner (`attempt X/8`), then automatic reauthentication under NEW identities: `carol#3828 → carol#9698` (browser), `bob#8953 → bob#7497` (terminal) |
+| Injector refusal on LAN bind observed | `server.py: error: fault injection requires a loopback relay bind, not <A-IP> -> <A-IP>` — at argument validation, while the real server held the port |
 
 This table is deliberately a form, like the failure-evidence template: the
 two-host rehearsal is the one topology with zero automated coverage, so its
