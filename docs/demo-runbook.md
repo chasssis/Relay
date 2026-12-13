@@ -303,7 +303,7 @@ Each step names the assignment demonstration-checklist item it satisfies.
 
 | Item | Value |
 |---|---|
-| Rehearsed on final equipment | 2026-08-06. Host A: physical PC, Windows 11 Pro 10.0.22631, Python 3.13.2. Host B: VirtualBox VM (bridged adapter), Ubuntu 24.04, Python 3.12. Distinct RFC 1918 addresses on one LAN subnet (real addresses redacted from published evidence per policy; see `docs/evidence/d2/manifest.md`) |
+| Rehearsed on final equipment | 2026-08-06. Host A: physical PC, Windows 11 Pro 10.0.22631, Python 3.13.2. Host B: VirtualBox VM (bridged adapter), Ubuntu 24.04, Python 3.12. Distinct RFC 1918 addresses on one LAN subnet (real addresses not published) |
 | Commit | `dc6cb99` (clean tree; `selftest-demo.log`: 425 run, 0 skipped, 0 failed, 0 errors) |
 | Certificate fingerprint verified identical on both hosts | Yes — SHA-256 `d2fc0f8f08f5e72b9ababc943f40cccd301a7683d9440193de33f6598cf80eb3` on both, compared side by side before any client connected |
 | Browser WSS trust method that worked | Interstitial fallback. Firefox's Authorities import of the self-signed leaf did **not** enable WSS; browsing `https://<A-IP>:12001` once → Advanced → accept → `426 Upgrade Required`, then the chat page connected. (`certutil` is Windows-only; Host B is Ubuntu.) |
